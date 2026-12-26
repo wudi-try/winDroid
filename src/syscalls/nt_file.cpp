@@ -1691,9 +1691,12 @@ NTSTATUS query_directory_common(HANDLE h,
     }
 
     if (obj->dir_index >= obj->dir_entries.size()) {
-        iosb->Status = STATUS_NO_MORE_FILES;
+        // 首次按通配符/文件名查询无匹配时返回对象不存在，而非“枚举结束”
+        const NTSTATUS empty_status = (start == 0 && obj->dir_entries.empty())
+            ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+        iosb->Status = empty_status;
         iosb->Information = 0;
-        return report(STATUS_NO_MORE_FILES);
+        return report(empty_status);
     }
 
     size_t used = 0;

@@ -260,28 +260,26 @@ NTSTATUS sys_NtGetNlsSectionPtr(TrapFrame& tf) {
     if (!writable_user_buffer(ptr_out, sizeof(*ptr_out))) return STATUS_ACCESS_VIOLATION;
     if (size_out && !writable_user_buffer(size_out, sizeof(*size_out))) return STATUS_ACCESS_VIOLATION;
 
-    std::string file_name;
+    // 真实 Windows 文件系统不区分大小写，rootfs 为大小写敏感的 Android 目录
+    std::vector<std::string> candidates;
     if (sec_type == 11) {
-        file_name = "\\??\\C:\\Windows\\System32\\c_" + std::to_string(sec_data) + ".nls";
+        const std::string num = std::to_string(sec_data);
+        candidates.push_back("\\??\\C:\\Windows\\System32\\C_" + num + ".NLS");
+        candidates.push_back("\\??\\C:\\Windows\\System32\\c_" + num + ".nls");
     } else if (sec_type == 10) {
-        file_name = "\\??\\C:\\Windows\\System32\\l_intl.nls";
+        candidates.push_back("\\??\\C:\\Windows\\System32\\l_intl.nls");
     } else {
-        file_name = "\\??\\C:\\Windows\\System32\\locale.nls";
+        candidates.push_back("\\??\\C:\\Windows\\System32\\locale.nls");
     }
 
-    std::string host_path;
-    if (!NtVfs::instance().resolve_nt_path(file_name, host_path)) {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    }
-
-    int fd = ::open(host_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        if (!NtVfs::instance().resolve_nt_path("\\??\\C:\\Windows\\System32\\l_intl.nls", host_path)) {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        }
+    int fd = -1;
+    for (const auto& file_name : candidates) {
+        std::string host_path;
+        if (!NtVfs::instance().resolve_nt_path(file_name, host_path)) continue;
         fd = ::open(host_path.c_str(), O_RDONLY);
-        if (fd < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (fd >= 0) break;
     }
+    if (fd < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
 
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) {

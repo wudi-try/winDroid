@@ -502,6 +502,7 @@ public:
     uint64_t server_info_addr() const { return server_info_addr_; }
     uint64_t handle_table_addr() const { return handle_table_addr_; }
     uint64_t disp_info_addr() const { return disp_info_addr_; }
+    uint64_t map_desktop_object(uint64_t hwnd) const;
     uint64_t callback_scratch_addr() const { return callback_scratch_addr_; }
     uint64_t gdi_shared_table_addr() const { return gdi_shared_table_addr_; }
 

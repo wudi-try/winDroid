@@ -707,9 +707,11 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
             return 0;
         };
 
-        PVOID cp_data = map_nls("C_1252.NLS", "c_1252.nls");
-        if (!cp_data) cp_data = map_nls("C_936.NLS", "c_936.nls");
-        PVOID oem_data = map_nls("C_437.NLS", "c_437.nls");
+        // 中文系统 ACP/OEM 均为 936，PEB 需挂 C_936.NLS
+        PVOID cp_data = map_nls("C_936.NLS", "c_936.nls");
+        if (!cp_data) cp_data = map_nls("C_1252.NLS", "c_1252.nls");
+        PVOID oem_data = map_nls("C_936.NLS", "c_936.nls");
+        if (!oem_data) oem_data = map_nls("C_437.NLS", "c_437.nls");
         if (!oem_data) oem_data = cp_data;
         PVOID case_data = map_nls("l_intl.nls", "L_INTL.NLS");
         ctx.peb->AnsiCodePageData = cp_data;

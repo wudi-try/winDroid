@@ -395,9 +395,29 @@ void Win32kState::ensure_initialized() {
         std::memcpy(si + 0x364 + i * 2, &atom, 2);
     }
     int32_t cx_char = 8, cy_char = 16, dpi_96 = 96;
-    std::memcpy(si + 0x1450 + 0x00, &dpi_96, 4);
-    std::memcpy(si + 0x1450 + 0x20, &cx_char, 4);
-    std::memcpy(si + 0x1450 + 0x24, &cy_char, 4);
+    for (size_t dpi_entry : {size_t{0x13e8}, size_t{0x1450}}) {
+        std::memcpy(si + dpi_entry + 0x00, &dpi_96, 4);
+        std::memcpy(si + dpi_entry + 0x20, &cx_char, 4);
+        std::memcpy(si + dpi_entry + 0x24, &cy_char, 4);
+    }
+
+    // gpsi system DPI + default UI LOGFONT (read by user32 dialog font/base-unit setup)
+    uint16_t sys_dpi = 96;
+    std::memcpy(si + 0x1b56, &sys_dpi, 2);
+    struct GpsiLogFontW {
+        int32_t lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+        uint8_t lfItalic, lfUnderline, lfStrikeOut, lfCharSet;
+        uint8_t lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+        uint16_t lfFaceName[32];
+    };
+    static_assert(sizeof(GpsiLogFontW) == 92);
+    GpsiLogFontW ui_font{};
+    ui_font.lfHeight = -12;
+    ui_font.lfWeight = 400;
+    ui_font.lfCharSet = 1;
+    ui_font.lfQuality = 5;
+    std::memcpy(ui_font.lfFaceName, L"Segoe UI", sizeof(L"Segoe UI"));
+    std::memcpy(si + 0x138c, &ui_font, sizeof(ui_font));
 
     // gpsi aiSysMet (+0x768) and DPI-bucketed metrics (+0x8EC, 30 slots/bucket)
     int32_t sm[96] = {};
@@ -1396,10 +1416,21 @@ uint64_t Win32kState::find_key_target(uint64_t fallback_top) {
         }
         return false;
     };
-    if (focused_hwnd_ && focused_hwnd_ != fallback_top && in_target(focused_hwnd_))
-        return focused_hwnd_;
+    // 文件对话框导航后焦点可能停留在视图列表，优先落到文件名编辑框
     if (caret_.hwnd && caret_.hwnd != fallback_top && in_target(caret_.hwnd))
         return caret_.hwnd;
+    for (auto it = window_order_.rbegin(); it != window_order_.rend(); ++it) {
+        auto* ch = get_window(*it);
+        if (!ch || !in_target(*it)) continue;
+        if (ch->menu_or_id != 0x480u && ch->menu_or_id != 0x47cu) continue;
+        std::string cls = lower_ascii(ch->class_name);
+        bool is_edit = cls == "edit" ||
+            (cls.size() > 5 && cls.compare(cls.size() - 5, 5, "!edit") == 0) ||
+            cls.find("richedit") != std::string::npos;
+        if (is_edit) return ch->hwnd;
+    }
+    if (focused_hwnd_ && focused_hwnd_ != fallback_top && in_target(focused_hwnd_))
+        return focused_hwnd_;
     for (auto it = window_order_.rbegin(); it != window_order_.rend(); ++it) {
         auto* ch = get_window(*it);
         if (!ch || !in_target(*it)) continue;
@@ -1649,6 +1680,10 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(ws + 0x120, &dpi_ctx, 4);
         std::memcpy(ws + 0x128, &extra_ptr, 8);
         std::memcpy(ws + 0x168, &dlg_ptr, 8);
+        // dialog base units (user32 MapDialogRect / dialog template layout)
+        int32_t dlg_base_x = 8, dlg_base_y = 16;
+        std::memcpy(ws + 0x1A8, &dlg_base_x, 4);
+        std::memcpy(ws + 0x1AC, &dlg_base_y, 4);
         std::memcpy(ws + 0x140, &w.menu_or_id, 8);
         uint32_t owner_tid = static_cast<uint32_t>(::getpid());
         uint32_t owner_pid = static_cast<uint32_t>(::getpid());
@@ -1665,6 +1700,13 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
 
         if (w.parent == 0) {
             std::memcpy(ws + 0x30, &desktop_heap_addr_, 8);
+            if (w.owner_hwnd != 0) {
+                auto oit = windows_.find(w.owner_hwnd);
+                if (oit != windows_.end() && oit->second.wnd_struct != 0) {
+                    uint64_t owner_wnd = oit->second.wnd_struct;
+                    std::memcpy(ws + 0x40, &owner_wnd, 8);
+                }
+            }
         } else {
             auto pit = windows_.find(w.parent);
             if (pit != windows_.end() && pit->second.wnd_struct != 0) {
@@ -1776,6 +1818,14 @@ bool Win32kState::destroy_window(uint64_t hwnd) {
         caret_.hwnd = 0;
     }
     return true;
+}
+
+uint64_t Win32kState::map_desktop_object(uint64_t hwnd) const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    if (hwnd == 0x10000ULL) return desktop_heap_addr_;
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || it->second.destroyed) return 0;
+    return it->second.wnd_struct;
 }
 
 uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {

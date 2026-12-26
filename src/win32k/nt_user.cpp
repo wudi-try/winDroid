@@ -1792,7 +1792,21 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
     spec.y = static_cast<int32_t>(arg_at(tf, 6));
     spec.w = static_cast<int32_t>(arg_at(tf, 7));
     spec.h = static_cast<int32_t>(arg_at(tf, 8));
-    spec.parent = arg_at(tf, 9);
+    {
+        const uint64_t parent_arg = arg_at(tf, 9);
+        if ((spec.style & 0x40000000u) != 0) {
+            spec.parent = parent_arg;
+            spec.owner_hwnd = 0;
+        } else if (parent_arg == static_cast<uint64_t>(-3)) {
+            // HWND_MESSAGE 消息窗口
+            spec.parent = parent_arg;
+            spec.owner_hwnd = 0;
+        } else {
+            // 非 WS_CHILD 时第 5 参数是 owner，不是 parent
+            spec.parent = 0;
+            spec.owner_hwnd = parent_arg;
+        }
+    }
     spec.menu_or_id = arg_at(tf, 10);
     spec.hinstance = arg_at(tf, 11);
     uint64_t lp_param = arg_at(tf, 12);
@@ -5576,6 +5590,13 @@ NTSTATUS sys_NtUserChildWindowFromPointEx(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtUserMapDesktopObject(TrapFrame& tf) {
+    tf.x[0] = Win32kState::instance().map_desktop_object(arg_at(tf, 0));
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtUserMapDesktopObject, 0xFFFF, sys_NtUserMapDesktopObject);
 REGISTER_NT_SYSCALL(NtUserSetCapture, 0x1601, sys_NtUserSetCapture);
 REGISTER_NT_SYSCALL(NtUserReleaseCapture, 0x1602, sys_NtUserReleaseCapture);
 REGISTER_NT_SYSCALL(NtUserGetKeyState, 0x1603, sys_NtUserGetKeyState);
