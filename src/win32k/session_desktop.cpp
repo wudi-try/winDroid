@@ -16,6 +16,7 @@ bool SessionServer::launch_app(const std::string& app_name) {
         {"notepad", "System32/notepad.exe", "142,54"},
         {"regedit", "regedit.exe", "-134,-34"},
         {"winver", "System32/winver.exe", "294,92"},
+        {"charmap", "System32/charmap.exe", "390,70"},
     };
     for (const auto& app : apps) {
         if (app_name != app.name) continue;

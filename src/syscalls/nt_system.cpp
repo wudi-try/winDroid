@@ -245,9 +245,9 @@ NTSTATUS sys_NtApphelpCacheControl(TrapFrame& tf) {
                 service_class);
         return STATUS_INVALID_INFO_CLASS;
     }
-    if (!(reported.fetch_or(bit) & bit))
-        std::fprintf(stderr, "[ntkernel] NtApphelpCacheControl service class 0x%x not implemented\n",
-            service_class);
+    // No shim database: class 6 (kernel shim query) and the other cache
+    // queries all report NOT_FOUND so callers take their normal fallback.
+    (void)reported;
     return static_cast<NTSTATUS>(0xC0000225u); // STATUS_NOT_FOUND; callers rely on failure
 }
 

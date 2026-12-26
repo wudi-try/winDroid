@@ -67,6 +67,11 @@ DEFINE_NT_SYSCALL(NtUserEnableWindow_raw, 0x140A)
 DEFINE_NT_SYSCALL(NtUserGetDC_raw, 0x1110)
 DEFINE_NT_SYSCALL(NtUserGetWindowDC_raw, 0x105E)
 DEFINE_NT_SYSCALL(NtUserReleaseDC_raw, 0x1111)
+DEFINE_NT_SYSCALL(NtUserQueryWindow_raw, 0x100E)
+DEFINE_NT_SYSCALL(NtUserSetDialogControlDpiChangeBehavior_raw, 0x1547)
+DEFINE_NT_SYSCALL(NtUserCopyAcceleratorTable_raw, 0x1027)
+DEFINE_NT_SYSCALL(NtUserCreateAcceleratorTable_raw, 0x10DE)
+DEFINE_NT_SYSCALL(NtUserDestroyAcceleratorTable_raw, 0x10EA)
 
 DEFINE_NT_SYSCALL(NtGdiInit_raw, 0x1200)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleDC_raw, 0x1203)
@@ -86,6 +91,10 @@ DEFINE_NT_SYSCALL(NtGdiSetTextColor_raw, 0x1214)
 DEFINE_NT_SYSCALL(NtGdiSetBkColor_raw, 0x1215)
 DEFINE_NT_SYSCALL(NtGdiSetBkMode_raw, 0x1216)
 DEFINE_NT_SYSCALL(NtGdiGetDCDword_raw, 0x103A)
+DEFINE_NT_SYSCALL(NtGdiGetRegionData_raw, 0x103B)
+DEFINE_NT_SYSCALL(NtGdiLineTo_raw, 0x103C)
+DEFINE_NT_SYSCALL(NtGdiPolyPolyDraw_raw, 0x1043)
+DEFINE_NT_SYSCALL(NtGdiRectangle_raw, 0x1088)
 DEFINE_NT_SYSCALL(NtGdiGetTextCharsetInfo_raw, 0x1048)
 DEFINE_NT_SYSCALL(NtGdiExtGetObjectW_raw, 0x104D)
 DEFINE_NT_SYSCALL(NtGdiGetTextFaceW_raw, 0x1078)
@@ -407,6 +416,23 @@ static void test_window_contracts(HANDLE hwnd) {
     r = NtUserEnableWindow_raw(hwnd, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     CHECK((uint32_t)r == 1, "EnableWindow enable previous state mismatch", 55);
 
+    uint8_t* teb = 0;
+    __asm__ volatile("mov %0, x18" : "=r"(teb));
+    uint64_t owner_pid = *(uint64_t*)(teb + 0x40);
+    uint64_t owner_tid = *(uint64_t*)(teb + 0x48);
+    clear_error();
+    r = NtUserQueryWindow_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(r == owner_pid && owner_pid != 0, "QueryWindow process id mismatch", 56);
+    clear_error();
+    r = NtUserQueryWindow_raw(hwnd, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(r == owner_tid && owner_tid != 0, "QueryWindow thread id mismatch", 57);
+    clear_error();
+    r = NtUserQueryWindow_raw(0xdeadbeefull, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(r == 0, "QueryWindow invalid hwnd returned data", 58);
+    r = NtUserSetDialogControlDpiChangeBehavior_raw(hwnd, 1, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(r == 1, "SetDialogControlDpiChangeBehavior returned false", 59);
+
     clear_error();
     r = NtUserGetDC_raw(0xdeadbeefull, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -585,6 +611,10 @@ static void test_gdi_contracts(void) {
     CHECK((int32_t)r == 1 && dw == 0,
         "GetDCDword unsupported attr zero-fill mismatch", 136);
     dw = 0xdeadbeefu;
+    r = NtGdiGetDCDword_raw(hdc, 7, (uint64_t)&dw, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK((int32_t)r == 1 && dw == 0, "GetDCDword attr 7 mismatch", 141);
+    dw = 0xdeadbeefu;
     r = NtGdiGetDCDword_raw(0x000A4141ull, 1, (uint64_t)&dw, 0,
         0, 0, 0, 0, 0, 0, 0, 0);
     CHECK((int32_t)r == 0 && dw == 0xdeadbeefu,
@@ -762,6 +792,56 @@ static void test_gdi_contracts(void) {
         get32(rb_bmi + 20) == 256,
         "GetDIBits readback mismatch", 172);
 
+    HANDLE line_pen = NtGdiCreatePen_raw(0, 1, 0x000000FFu, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(line_pen != 0 &&
+        NtGdiSelectPen_raw(dib_dc, line_pen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0,
+        "LineTo pen fixture failed", 208);
+    fill_mem((void*)dbits32, 0, 64 * 4);
+    r = NtGdiLineTo_raw(dib_dc, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK((int32_t)r == 1, "LineTo horizontal failed", 209);
+    int line_ok = 1;
+    for (int x = 0; x < 8; ++x) {
+        uint32_t want = (x < 6) ? 0x00FF0000u : 0;
+        if (dbits32[x] != want) line_ok = 0;
+    }
+    CHECK(line_ok, "LineTo horizontal pixels mismatch", 210);
+    r = NtGdiLineTo_raw(dib_dc, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK((int32_t)r == 1, "LineTo vertical failed", 211);
+    line_ok = 1;
+    for (int y = 0; y < 6; ++y) {
+        uint32_t want = (y < 5) ? 0x00FF0000u : 0;
+        if (dbits32[y * 8 + 6] != want) line_ok = 0;
+    }
+    CHECK(line_ok, "LineTo current position update mismatch", 212);
+    CHECK((int32_t)NtGdiLineTo_raw(0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0,
+        "LineTo invalid DC accepted", 213);
+
+    HANDLE rect_brush = NtGdiCreateSolidBrush_raw(0x0000FF00u, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    HANDLE rect_pen = NtGdiCreatePen_raw(0, 1, 0x00FF0000u, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(rect_brush != 0 && rect_pen != 0 &&
+        NtGdiSelectBrush_raw(dib_dc, rect_brush, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 &&
+        NtGdiSelectPen_raw(dib_dc, rect_pen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0,
+        "Rectangle fixtures failed", 227);
+    fill_mem((void*)dbits32, 0, 64 * 4);
+    r = NtGdiRectangle_raw(dib_dc, 1, 1, 7, 7, 0, 0, 0, 0, 0, 0, 0);
+    CHECK((int32_t)r == 1, "Rectangle failed", 228);
+    int rect_ok = 1;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            uint32_t want = 0;
+            if (x >= 1 && x < 7 && y >= 1 && y < 7)
+                want = (x == 1 || x == 6 || y == 1 || y == 6)
+                    ? 0x000000FFu : 0x0000FF00u;
+            if (dbits32[y * 8 + x] != want) rect_ok = 0;
+        }
+    }
+    CHECK(rect_ok, "Rectangle pixels mismatch", 229);
+    CHECK((int32_t)NtGdiRectangle_raw(0, 1, 1, 7, 7, 0, 0, 0, 0, 0, 0, 0) == 0,
+        "Rectangle invalid DC accepted", 230);
+
     uint8_t bad_bmi[40];
     init_bmi(bad_bmi, 8, -8, 8);
     put32(bad_bmi + 20, 0xa5a5a5a5u);
@@ -869,6 +949,78 @@ static void test_gdi_contracts(void) {
         "DeleteObject forged handle accepted", 206);
     CHECK((int32_t)NtGdiDeleteObjectApp_raw(0xdead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0,
         "DeleteObject invalid handle accepted", 207);
+
+    uint32_t tri[6] = {2, 2, 10, 2, 2, 10};
+    uint32_t tri_counts[1] = {3};
+    r = NtGdiPolyPolyDraw_raw(1, (uint64_t)tri, (uint64_t)tri_counts, 1, 6,
+        0, 0, 0, 0, 0, 0, 0);
+    CHECK(r != 0 && r != 1, "CreatePolyPolygonRgn iFunc 6 failed", 214);
+    uint32_t rgn_needed = (uint32_t)NtGdiGetRegionData_raw(r, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(rgn_needed >= 32 + 16 && rgn_needed <= 256 && ((rgn_needed - 32) % 16) == 0,
+        "CreatePolyPolygonRgn region data size mismatch", 215);
+    uint8_t rgn_data[256];
+    fill_mem(rgn_data, 0xa5, sizeof(rgn_data));
+    uint32_t rgn_got = (uint32_t)NtGdiGetRegionData_raw(r, sizeof(rgn_data),
+        (uint64_t)rgn_data, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(rgn_got == rgn_needed && get32(rgn_data) == 32 && get32(rgn_data + 4) == 1 &&
+        get32(rgn_data + 8) == (rgn_needed - 32) / 16 &&
+        get32(rgn_data + 12) == rgn_needed - 32,
+        "CreatePolyPolygonRgn region header mismatch", 216);
+    int32_t rleft = (int32_t)get32(rgn_data + 16);
+    int32_t rtop = (int32_t)get32(rgn_data + 20);
+    int32_t rright = (int32_t)get32(rgn_data + 24);
+    int32_t rbottom = (int32_t)get32(rgn_data + 28);
+    CHECK(rleft == 2 && rtop == 2 && rright == 10 && rbottom == 10,
+        "CreatePolyPolygonRgn region bounds mismatch", 217);
+    uint32_t rgn_area = 0;
+    for (uint32_t i = 0; i < (rgn_needed - 32) / 16; ++i) {
+        const uint8_t* rc = rgn_data + 32 + i * 16;
+        int32_t l = (int32_t)get32(rc);
+        int32_t t = (int32_t)get32(rc + 4);
+        int32_t rr = (int32_t)get32(rc + 8);
+        int32_t bb = (int32_t)get32(rc + 12);
+        CHECK(rr > l && bb > t, "CreatePolyPolygonRgn empty rect", 218);
+        rgn_area += (uint32_t)(rr - l) * (uint32_t)(bb - t);
+    }
+    CHECK(rgn_area == 36, "CreatePolyPolygonRgn region area mismatch", 219);
+    CHECK((int32_t)NtGdiDeleteObjectApp_raw(r, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 1,
+        "CreatePolyPolygonRgn delete failed", 220);
+    r = NtGdiPolyPolyDraw_raw(3, (uint64_t)tri, (uint64_t)tri_counts, 1, 6,
+        0, 0, 0, 0, 0, 0, 0);
+    CHECK(r == 0, "CreatePolyPolygonRgn invalid fill mode accepted", 221);
+}
+
+static void test_accel_contracts(void) {
+    struct { uint8_t f_virt, pad; uint16_t key, cmd; } src[2];
+    fill_mem(src, 0, sizeof(src));
+    src[0].f_virt = 0x08;
+    src[0].key = 0x53;
+    src[0].cmd = 100;
+    src[1].f_virt = 0x09;
+    src[1].key = 0x4F;
+    src[1].cmd = 101;
+    uint64_t h = NtUserCreateAcceleratorTable_raw((uint64_t)src, 2, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(h != 0, "CreateAcceleratorTable failed", 222);
+    uint64_t n = NtUserCopyAcceleratorTable_raw(h, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(n == 2, "CopyAcceleratorTable count query mismatch", 223);
+    uint8_t dst[16];
+    fill_mem(dst, 0xa5, sizeof(dst));
+    n = NtUserCopyAcceleratorTable_raw(h, (uint64_t)dst, 2,
+        0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(n == 2 && dst[0] == src[0].f_virt && dst[2] == (uint8_t)0x53 &&
+        dst[4] == 100 && dst[6] == src[1].f_virt && dst[8] == (uint8_t)0x4F &&
+        dst[10] == 101, "CopyAcceleratorTable entries mismatch", 224);
+    fill_mem(dst, 0xa5, sizeof(dst));
+    n = NtUserCopyAcceleratorTable_raw(h, (uint64_t)dst, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(n == 1 && dst[0] == src[0].f_virt && dst[2] == (uint8_t)0x53 &&
+        dst[4] == 100 && dst[6] == 0xa5,
+        "CopyAcceleratorTable truncation mismatch", 225);
+    CHECK(NtUserDestroyAcceleratorTable_raw(h, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 1,
+        "DestroyAcceleratorTable failed", 226);
 }
 
 __attribute__((section(".text.entry")))
@@ -919,6 +1071,9 @@ void AbiGuestEntry(void* peb_arg) {
 
     test_gdi_contracts();
     write_msg("[PASS] GDI handle, object, output and buffer validation contracts\n");
+
+    test_accel_contracts();
+    write_msg("[PASS] Accelerator table copy and destroy contracts\n");
 
     uint64_t free_size = 0;
     r = NtFreeVirtualMemory_raw((uint64_t)-1LL,

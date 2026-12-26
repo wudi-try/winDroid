@@ -299,7 +299,7 @@ static void query_misc_process(void) {
     uint8_t *guard3 = g3 + 0x1000;
     fill(mit, sizeof(mit), 0xa5);
     ret = 0x44444444u;
-    CHECK(NtQueryInformationProcess((H)-1, 3, mit, 8, &ret) == 0xc0000003u);
+    CHECK(NtQueryInformationProcess((H)-1, 0x7ffe, mit, 8, &ret) == 0xc0000003u);
     CHECK(ret == 0x44444444u && mit[0] == 0xa5);
     fill(mit, sizeof(mit), 0xa5);
     ret = 0x55555555u;
@@ -576,11 +576,53 @@ static void vm_query_tests(void) {
     CHECK(!NtFreeVirtualMemory((H)-1, &reg_base, &reg_size, 0x8000));
 }
 
+static void vm_counters_tests(void) {
+    uint8_t vm[0x70];
+    fill(vm, sizeof(vm), 0xa5);
+    U ret = 0;
+    CHECK(!NtQueryInformationProcess((H)-1, 3, vm, 0x68, &ret));
+    CHECK(ret == 0x68);
+    unsigned long long peak_virt = 0, working_set = 0;
+    __builtin_memcpy(&peak_virt, vm, 8);
+    __builtin_memcpy(&working_set, vm + 32, 8);
+    CHECK(peak_virt > 0 && working_set > 0 && working_set <= peak_virt);
+    CHECK(vm[0x68] == 0xa5 && vm[0x6f] == 0xa5);
+
+    uint8_t vm60[0x64];
+    fill(vm60, sizeof(vm60), 0xa5);
+    ret = 0;
+    CHECK(!NtQueryInformationProcess((H)-1, 3, vm60, 0x60, &ret));
+    CHECK(ret == 0x68 && vm60[0x60] == 0xa5 && vm60[0x63] == 0xa5);
+
+    uint8_t shortvm[0x60];
+    fill(shortvm, sizeof(shortvm), 0xa5);
+    ret = 0;
+    CHECK(NtQueryInformationProcess((H)-1, 3, shortvm, 0x5f, &ret) == 0xc0000004u);
+    CHECK(ret == 0x68 && shortvm[0] == 0xa5);
+    CHECK(NtQueryInformationProcess((H)-1, 3, 0, 0x60, &ret) == 0xc0000005u);
+    CHECK(NtQueryInformationProcess((H)-1, 3, vm, 0x68, (U *)1) == 0xc0000005u);
+}
+
+static void enclave_policy_tests(void) {
+    uint8_t enclave[176];
+    for (U i = 0; i < sizeof(enclave); ++i) enclave[i] = 0xa5;
+    U ret = 0;
+    CHECK(!NtQueryInformationProcess((H)-1, 86, enclave, sizeof(enclave), &ret));
+    CHECK(ret == sizeof(enclave));
+    for (U i = 0; i < sizeof(enclave); ++i) CHECK(enclave[i] == 0);
+    ret = 0;
+    CHECK(NtQueryInformationProcess((H)-1, 86, enclave, 175, &ret) == 0xc0000004u);
+    CHECK(NtQueryInformationProcess((H)-1, 86, 0, sizeof(enclave), &ret) == 0xc0000005u);
+    CHECK(NtQueryInformationProcess((H)-1, 86, enclave, sizeof(enclave), (U *)1) == 0xc0000005u);
+}
+
 void Entry(void) {
     process_tests();
     vm_copy_tests();
     vm_alloc_tests();
     vm_query_tests();
+    vm_counters_tests();
+    enclave_policy_tests();
     PASS("NtQueryInformationProcess NtReadVirtualMemory NtWriteVirtualMemory "
         "NtAllocateVirtualMemoryEx NtQueryVirtualMemory");
 }

@@ -8,13 +8,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <thread>
@@ -27,6 +33,7 @@
 namespace ntkernel {
 namespace {
 bool flush_batch(TrapFrame& tf, uint64_t only_dc, uint64_t source = 0);
+bool region_bands(GdiClip& clip);
 
 struct SurfaceTarget {
     uint32_t* pixels = nullptr;
@@ -495,6 +502,120 @@ NTSTATUS sys_NtGdiSetBkMode(TrapFrame& tf) {
     dc->bk_mode = mode;
     dc->sync_to_dc_attr();
     return prev;
+}
+
+NTSTATUS sys_NtGdiSaveDC(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    flush_batch(tf, dc->handle);
+    dc->sync_from_dc_attr();
+    if (dc->saved_dc_states.size() >= 64) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    GdiSavedDcState saved;
+    saved.id = dc->next_dc_state_id++;
+    if (dc->next_dc_state_id == 0) dc->next_dc_state_id = 1;
+    saved.sel_font = dc->sel_font;
+    saved.sel_brush = dc->sel_brush;
+    saved.sel_pen = dc->sel_pen;
+    saved.text_color = dc->text_color;
+    saved.bk_color = dc->bk_color;
+    saved.dc_brush_color = dc->dc_brush_color;
+    saved.dc_pen_color = dc->dc_pen_color;
+    saved.bk_mode = dc->bk_mode;
+    saved.text_align = dc->text_align;
+    saved.win_org_x = dc->win_org_x;
+    saved.win_org_y = dc->win_org_y;
+    saved.vp_org_x = dc->vp_org_x;
+    saved.vp_org_y = dc->vp_org_y;
+    saved.bounds_enabled = dc->bounds_enabled;
+    std::memcpy(saved.bounds, dc->bounds, sizeof(saved.bounds));
+    saved.layout = dc->layout;
+    saved.clip = dc->clip();
+    tf.x[0] = saved.id;
+    dc->saved_dc_states.push_back(std::move(saved));
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiRestoreDC(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    int32_t saved_dc = static_cast<int32_t>(arg_at(tf, 1));
+    if (!dc || dc->type != 1) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    flush_batch(tf, dc->handle);
+    dc->sync_from_dc_attr();
+    auto& states = dc->saved_dc_states;
+    if (saved_dc == 0 || states.empty()) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    size_t index = SIZE_MAX;
+    if (saved_dc < 0) {
+        const uint64_t depth = static_cast<uint64_t>(-static_cast<int64_t>(saved_dc));
+        if (depth <= states.size()) index = states.size() - static_cast<size_t>(depth);
+    } else {
+        for (size_t i = states.size(); i > 0; --i) {
+            if (states[i - 1].id == static_cast<uint32_t>(saved_dc)) {
+                index = i - 1;
+                break;
+            }
+        }
+    }
+    if (index == SIZE_MAX) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    const GdiSavedDcState saved = states[index];
+    states.erase(states.begin() + static_cast<ptrdiff_t>(index), states.end());
+    dc->sel_font = saved.sel_font;
+    dc->sel_brush = saved.sel_brush;
+    dc->sel_pen = saved.sel_pen;
+    dc->text_color = saved.text_color;
+    dc->bk_color = saved.bk_color;
+    dc->dc_brush_color = saved.dc_brush_color;
+    dc->dc_pen_color = saved.dc_pen_color;
+    dc->bk_mode = saved.bk_mode;
+    dc->text_align = saved.text_align;
+    dc->win_org_x = saved.win_org_x;
+    dc->win_org_y = saved.win_org_y;
+    dc->vp_org_x = saved.vp_org_x;
+    dc->vp_org_y = saved.vp_org_y;
+    dc->bounds_enabled = saved.bounds_enabled;
+    std::memcpy(dc->bounds, saved.bounds, sizeof(dc->bounds));
+    dc->layout = saved.layout;
+    dc->set_clip(saved.clip);
+    dc->sync_to_dc_attr();
+    tf.x[0] = 1;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiSetLayout(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    const uint32_t layout = static_cast<uint32_t>(arg_at(tf, 2));
+    if (!dc || dc->type != 1) {
+        tf.x[0] = 0xFFFFFFFFu;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    dc->sync_from_dc_attr();
+    const uint32_t prev = dc->layout;
+    dc->layout = layout;
+    tf.x[0] = prev;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
 }
 
 bool pat_blt(GdiObject* dc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rop,
@@ -1050,7 +1171,6 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
 
     if (pwsz > 0x10000ULL && cwc > 0 && cwc <= 4096) {
         const auto* w = reinterpret_cast<const uint16_t*>(pwsz);
-        std::string txt = utf16_to_visible_utf8(w, static_cast<size_t>(cwc));
 
         GdiClip clipped;
         const GdiClip* clip = dst.clip.get();
@@ -1065,14 +1185,28 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
         int fh = 14;
         bool bold = false;
         bool symbol = false;
+        std::string family;
         if (state.font) {
             if (auto* fobj = Win32kState::instance().get_gdi_object(state.font)) {
                 fh = std::clamp(fobj->font_height, 10, 72);
                 bold = (fobj->font_weight >= 600);
                 symbol = is_marlett_name(fobj->font_name);
+                family = fobj->font_name;
             }
         }
-        int tw = measure_utf16_extents(w, static_cast<size_t>(cwc), fh, bold, 0, nullptr, nullptr, symbol);
+        const bool glyph_index = (opts & 0x10u) != 0;
+        int tw = 0;
+        if (glyph_index) {
+            for (int i = 0; i < cwc; ++i) {
+                if (!w[i]) continue;
+                const auto& g = FontEngine::instance().get_glyph_by_index(
+                    w[i], fh, family, symbol);
+                tw += g.advance + (bold ? 1 : 0);
+            }
+        } else {
+            tw = measure_utf16_extents(w, static_cast<size_t>(cwc), fh, bold, 0,
+                nullptr, nullptr, symbol);
+        }
         uint32_t halign = state.align & 6u;
         if (halign == 6u) x -= tw / 2;
         else if (halign == 2u) x -= tw;
@@ -1086,8 +1220,15 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
                 for (int px = x0; px < x1; ++px) if (!clip || clip->contains(px, py)) row[px] = state.bg;
             }
         }
-        FontEngine::instance().draw_text_line(
-            dst.pixels, dst.width, dst.height, x, y, txt, fh, state.fg, bold, false, clip, symbol);
+        if (glyph_index) {
+            FontEngine::instance().draw_glyph_index_line(
+                dst.pixels, dst.width, dst.height, x, y, w, static_cast<size_t>(cwc),
+                fh, state.fg, bold, false, clip, symbol, family);
+        } else {
+            std::string txt = utf16_to_visible_utf8(w, static_cast<size_t>(cwc));
+            FontEngine::instance().draw_text_line(
+                dst.pixels, dst.width, dst.height, x, y, txt, fh, state.fg, bold, false, clip, symbol);
+        }
     }
     if (dst.bmp) dst.bmp->sync_to_dib();
     return true;
@@ -1425,32 +1566,176 @@ void draw_line_clipped(const SurfaceTarget& dst, int64_t x0, int64_t y0, int64_t
     }
 }
 
+NTSTATUS sys_NtGdiLineTo(TrapFrame& tf) {
+    const uint64_t hdc = arg_at(tf, 0);
+    auto* dc = Win32kState::instance().get_gdi_object(hdc);
+    if (!dc || dc->type != 1) return 0;
+    flush_batch(tf, hdc);
+    dc->sync_from_dc_attr();
+
+    const int32_t x = static_cast<int32_t>(arg_at(tf, 1));
+    const int32_t y = static_cast<int32_t>(arg_at(tf, 2));
+    int32_t cur_x = 0, cur_y = 0;
+    auto* da = dc->dc_attr_va > 0x10000ULL
+        ? reinterpret_cast<uint8_t*>(dc->dc_attr_va) : nullptr;
+    if (da) {
+        std::memcpy(&cur_x, da + 0xD8, 4);
+        std::memcpy(&cur_y, da + 0xDC, 4);
+    }
+
+    SurfaceTarget dst{};
+    if (resolve_dc_surface(dc, dst, true)) {
+        uint32_t pen_col = resolve_dc_pen_argb(dc);
+        bool draw_pen = (pen_col >> 24) != 0;
+        if (dst.bmp && dst.bmp->dib_bits_va && dst.bmp->dib_bpp == 32)
+            pen_col &= 0x00FFFFFFu;
+        const int64_t ox = static_cast<int64_t>(dc->vp_org_x) - dc->win_org_x;
+        const int64_t oy = static_cast<int64_t>(dc->vp_org_y) - dc->win_org_y;
+        if (draw_pen) {
+            draw_line_clipped(dst,
+                static_cast<int64_t>(cur_x) + ox, static_cast<int64_t>(cur_y) + oy,
+                static_cast<int64_t>(x) + ox, static_cast<int64_t>(y) + oy,
+                pen_col, true);
+        }
+        if (dst.bmp) dst.bmp->sync_to_dib();
+    }
+
+    if (da) {
+        std::memcpy(da + 0xD8, &x, 4);
+        std::memcpy(da + 0xDC, &y, 4);
+    }
+    return 1;
+}
+
+bool poly_polygon_rgn_fill(const std::vector<int32_t>& pts, const std::vector<uint32_t>& counts,
+    int32_t mode, GdiClip& out) {
+    if (mode != 1 && mode != 2) return false;
+    constexpr int64_t limit = 1 << 26;
+    int64_t min_y = std::numeric_limits<int64_t>::max();
+    int64_t max_y = std::numeric_limits<int64_t>::min();
+    for (size_t i = 0; i < pts.size(); i += 2) {
+        const int64_t x = pts[i], y = pts[i + 1];
+        if (x < -limit || x >= limit || y < -limit || y >= limit) return false;
+        min_y = std::min(min_y, y);
+        max_y = std::max(max_y, y);
+    }
+    if (max_y - min_y > 65535) return false;
+
+    for (int64_t y = min_y; y <= max_y; ++y) {
+        if (mode == 1) {
+            std::vector<double> xs;
+            size_t base = 0;
+            for (uint32_t c : counts) {
+                for (uint32_t j = 0; j < c; ++j) {
+                    const size_t a = base + j;
+                    const size_t b = base + ((j + 1) % c);
+                    const double ax = pts[a * 2], ay = pts[a * 2 + 1];
+                    const double bx = pts[b * 2], by = pts[b * 2 + 1];
+                    if ((ay <= y && by > y) || (by <= y && ay > y)) {
+                        const double t = (static_cast<double>(y) - ay) / (by - ay);
+                        xs.push_back(ax + t * (bx - ax));
+                    }
+                }
+                base += c;
+            }
+            std::sort(xs.begin(), xs.end());
+            for (size_t k = 0; k + 1 < xs.size(); k += 2) {
+                const int32_t sx = static_cast<int32_t>(xs[k]);
+                const int32_t ex = static_cast<int32_t>(xs[k + 1]);
+                if (ex > sx) out.add({sx, static_cast<int32_t>(y), ex, static_cast<int32_t>(y) + 1});
+            }
+        } else {
+            struct Event { double x; int delta; };
+            std::vector<Event> events;
+            size_t base = 0;
+            for (uint32_t c : counts) {
+                for (uint32_t j = 0; j < c; ++j) {
+                    const size_t a = base + j;
+                    const size_t b = base + ((j + 1) % c);
+                    const double ax = pts[a * 2], ay = pts[a * 2 + 1];
+                    const double bx = pts[b * 2], by = pts[b * 2 + 1];
+                    int delta = 0;
+                    if (ay <= y && by > y) delta = 1;
+                    else if (by <= y && ay > y) delta = -1;
+                    if (delta) {
+                        const double t = (static_cast<double>(y) - ay) / (by - ay);
+                        events.push_back({ax + t * (bx - ax), delta});
+                    }
+                }
+                base += c;
+            }
+            std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) {
+                return a.x < b.x;
+            });
+            int winding = 0;
+            bool inside = false;
+            double start = 0;
+            for (size_t i = 0; i < events.size();) {
+                const double x = events[i].x;
+                int delta = 0;
+                while (i < events.size() && std::abs(events[i].x - x) < 1e-9) {
+                    delta += events[i].delta;
+                    ++i;
+                }
+                const int prev = winding;
+                winding += delta;
+                if (prev == 0 && winding != 0) {
+                    inside = true;
+                    start = x;
+                } else if (prev != 0 && winding == 0 && inside) {
+                    const int32_t sx = static_cast<int32_t>(start);
+                    const int32_t ex = static_cast<int32_t>(x);
+                    if (ex > sx) out.add({sx, static_cast<int32_t>(y), ex, static_cast<int32_t>(y) + 1});
+                    inside = false;
+                }
+            }
+        }
+    }
+    return region_bands(out);
+}
+
 NTSTATUS sys_NtGdiPolyPolyDraw(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
-    uint64_t ppt_va = arg_at(tf, 1);
-    uint64_t pcpt_va = arg_at(tf, 2);
-    uint32_t ccpt = static_cast<uint32_t>(arg_at(tf, 3));
-    int32_t func = static_cast<int32_t>(arg_at(tf, 4));
-    if (func != 1 && func != 2) {
+    const uint64_t ppt_va = arg_at(tf, 1);
+    const uint64_t pcpt_va = arg_at(tf, 2);
+    const uint32_t ccpt = static_cast<uint32_t>(arg_at(tf, 3));
+    const int32_t func = static_cast<int32_t>(arg_at(tf, 4));
+    if (func != 1 && func != 2 && func != 6) {
         std::fprintf(stderr, "[GDI] unsupported PolyPolyDraw iFunc=%d\n", func);
         return 0;
     }
-    if (!dc || ccpt == 0 || ccpt > 4096 || !dib_readable(pcpt_va, static_cast<size_t>(ccpt) * 4)) {
+    if (ccpt == 0 || ccpt > 4096 || !dib_readable(pcpt_va, static_cast<size_t>(ccpt) * 4)) {
         return 0;
     }
 
     std::vector<uint32_t> counts(ccpt);
     std::memcpy(counts.data(), reinterpret_cast<const void*>(pcpt_va), static_cast<size_t>(ccpt) * 4);
     size_t total = 0;
+    const uint32_t min_points = (func == 6) ? 3u : 2u;
     for (uint32_t c : counts) {
-        if (c < 2 || c > 65536 - total) return 0;
+        if (c < min_points || c > 65536 - total) return 0;
         total += c;
     }
     if (!dib_readable(ppt_va, total * 8)) return 0;
 
     std::vector<int32_t> pts(total * 2);
     std::memcpy(pts.data(), reinterpret_cast<const void*>(ppt_va), total * 8);
+
+    if (func == 6) {
+        // CreatePolyPolygonRgn passes the polygon fill mode in the first slot.
+        GdiClip region;
+        if (!poly_polygon_rgn_fill(pts, counts, static_cast<int32_t>(arg_at(tf, 0)), region))
+            return 0;
+        GdiObject rgn{};
+        rgn.type = 0x04;
+        rgn.set_region(std::make_shared<GdiClip>(std::move(region)));
+        tf.x[0] = Win32kState::instance().create_gdi_object(rgn);
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc) return 0;
 
     SurfaceTarget dst{};
     if (!resolve_dc_surface(dc, dst, true)) return 1;
@@ -1532,6 +1817,56 @@ NTSTATUS sys_NtGdiPolyPolyDraw(TrapFrame& tf) {
         }
     }
 
+    if (dst.bmp) dst.bmp->sync_to_dib();
+    return 1;
+}
+
+NTSTATUS sys_NtGdiRectangle(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) return 0;
+    flush_batch(tf, arg_at(tf, 0));
+    dc->sync_from_dc_attr();
+    int32_t left = static_cast<int32_t>(arg_at(tf, 1));
+    int32_t top = static_cast<int32_t>(arg_at(tf, 2));
+    int32_t right = static_cast<int32_t>(arg_at(tf, 3));
+    int32_t bottom = static_cast<int32_t>(arg_at(tf, 4));
+    if (right < left) std::swap(left, right);
+    if (bottom < top) std::swap(top, bottom);
+
+    SurfaceTarget dst{};
+    if (!resolve_dc_surface(dc, dst, true)) return 1;
+    const bool is_dib32 = dst.bmp && dst.bmp->dib_bits_va && dst.bmp->dib_bpp == 32;
+    const int64_t ox = static_cast<int64_t>(dc->vp_org_x) - dc->win_org_x;
+    const int64_t oy = static_cast<int64_t>(dc->vp_org_y) - dc->win_org_y;
+    const int64_t l = static_cast<int64_t>(left) + ox;
+    const int64_t t = static_cast<int64_t>(top) + oy;
+    const int64_t r = static_cast<int64_t>(right) + ox;
+    const int64_t b = static_cast<int64_t>(bottom) + oy;
+
+    uint32_t brush_col = resolve_dc_brush_argb(dc);
+    const bool draw_brush = (brush_col >> 24) != 0;
+    if (is_dib32) brush_col &= 0x00FFFFFFu;
+    if (draw_brush && r > l && b > t) {
+        const int y0 = static_cast<int>(std::max<int64_t>(0, t));
+        const int y1 = static_cast<int>(std::min<int64_t>(dst.height, b));
+        const int x0 = static_cast<int>(std::max<int64_t>(0, l));
+        const int x1 = static_cast<int>(std::min<int64_t>(dst.width, r));
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = dst.pixels + static_cast<size_t>(y) * dst.width;
+            for (int x = x0; x < x1; ++x)
+                if (dst.visible(x, y)) row[x] = brush_col;
+        }
+    }
+
+    uint32_t pen_col = resolve_dc_pen_argb(dc);
+    const bool draw_pen = (pen_col >> 24) != 0;
+    if (is_dib32) pen_col &= 0x00FFFFFFu;
+    if (draw_pen && r > l && b > t) {
+        draw_line_clipped(dst, l, t, r - 1, t, pen_col);
+        draw_line_clipped(dst, l, b - 1, r - 1, b - 1, pen_col);
+        draw_line_clipped(dst, l, t, l, b - 1, pen_col);
+        draw_line_clipped(dst, r - 1, t, r - 1, b - 1, pen_col);
+    }
     if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
@@ -1840,7 +2175,6 @@ NTSTATUS sys_NtGdiGetCharABCWidthsW(TrapFrame& tf) {
     }
     return 1;
 }
-NTSTATUS sys_NtGdiGetFontData(TrapFrame& /*tf*/) { return static_cast<NTSTATUS>(0xFFFFFFFFu); }
 NTSTATUS sys_NtGdiFontIsLinked(TrapFrame& /*tf*/) { return 0; }
 NTSTATUS sys_NtGdiQueryFontAssocInfo(TrapFrame& /*tf*/) { return 0; }
 
@@ -1986,6 +2320,9 @@ NTSTATUS sys_NtGdiGetDCDword(TrapFrame& tf) {
     dc->sync_from_dc_attr();
     if (attr == 1) {
         *out = static_cast<uint32_t>(dc->bk_mode);
+    } else if (attr == 7) {
+        // Queried by gdi32full BitBlt/StretchBlt paths with default value 0.
+        *out = 0;
     } else {
         std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDCDword unsupported attr %u\n", attr);
         *out = 0;
@@ -2306,9 +2643,8 @@ bool execute_batch_record(GdiObject* dc, uint16_t type, uint16_t size, const uin
     if (type == 2 && size >= 96) {
         auto flags = batch_field<uint32_t>(record, 32);
         auto count = batch_field<uint32_t>(record, 56);
-        auto dx = batch_field<uint32_t>(record, 60);
         unsigned available = size - 84;
-        if (!count || count > available / 2 || flags & 0x10 || dx) return false;
+        if (!count || count > available / 2) return false;
         int32_t rc[4];
         std::memcpy(rc, record + 36, sizeof(rc));
         auto font = batch_field<uint64_t>(record, 64);
@@ -2401,7 +2737,625 @@ NTSTATUS sys_NtGdiFlush(TrapFrame& tf) {
 }
 NTSTATUS sys_NtGdiGetCharSet(TrapFrame& /*tf*/) { return 134; }
 NTSTATUS sys_NtGdiComputeXformCoefficients(TrapFrame& /*tf*/) { return 1; }
-NTSTATUS sys_NtGdiEnumFonts(TrapFrame& /*tf*/) { return 1; }
+namespace {
+struct RawMetricsBlock {
+    uint32_t unk0;
+    uint16_t slowFirstChar;
+    uint16_t slowLastChar;
+    int32_t tmHeight;
+    int32_t tmAscent;
+    int32_t tmDescent;
+    int32_t tmInternalLeading;
+    int32_t tmExternalLeading;
+    int32_t tmAveCharWidth;
+    int32_t tmMaxCharWidth;
+    int32_t tmWeight;
+    int32_t tmOverhang;
+    int32_t tmDigitizedAspectX;
+    int32_t tmDigitizedAspectY;
+    uint16_t tmFirstChar;
+    uint16_t tmLastChar;
+    uint16_t tmDefaultChar;
+    uint16_t tmBreakChar;
+    uint8_t tmItalic;
+    uint8_t tmUnderlined;
+    uint8_t tmStruckOut;
+    uint8_t tmPitchAndFamily;
+    uint8_t tmCharSet;
+    uint8_t pad0[3];
+    uint32_t ntmFlags;
+    uint32_t ntmSizeEM;
+    uint32_t ntmCellHeight;
+    uint32_t ntmAvgWidth;
+    uint8_t tail[0x18];
+    uint32_t aliasCount;
+    uint32_t aliasCount2;
+    uint32_t aliasPad;
+    uint8_t pad1[8];
+};
+static_assert(sizeof(RawMetricsBlock) == 0x80, "raw metrics block size");
+static_assert(offsetof(RawMetricsBlock, ntmFlags) == 0x44, "ntmFlags offset");
+static_assert(offsetof(RawMetricsBlock, aliasCount) == 0x6c, "alias count offset");
+
+struct RawEnumFontRecord {
+    uint32_t cb;
+    uint32_t off;
+    uint32_t flags;
+    int32_t lfHeight;
+    int32_t lfWidth;
+    int32_t lfEscapement;
+    int32_t lfOrientation;
+    int32_t lfWeight;
+    uint8_t lfItalic;
+    uint8_t lfUnderline;
+    uint8_t lfStrikeOut;
+    uint8_t lfCharSet;
+    uint8_t lfOutPrecision;
+    uint8_t lfClipPrecision;
+    uint8_t lfQuality;
+    uint8_t lfPitchAndFamily;
+    uint16_t lfFaceName[32];
+    uint16_t elfFullName[64];
+    uint16_t elfStyle[32];
+    uint16_t elfScript[32];
+    uint32_t extra0;
+    uint32_t extraCount;
+    RawMetricsBlock metrics;
+};
+static_assert(offsetof(RawEnumFontRecord, lfHeight) == 0x0c, "LOGFONT offset");
+static_assert(offsetof(RawEnumFontRecord, elfFullName) == 0x68, "full name offset");
+static_assert(offsetof(RawEnumFontRecord, elfStyle) == 0xe8, "style offset");
+static_assert(offsetof(RawEnumFontRecord, elfScript) == 0x128, "script offset");
+static_assert(offsetof(RawEnumFontRecord, extraCount) == 0x16c, "extra count offset");
+static_assert(offsetof(RawEnumFontRecord, metrics) == 0x170, "metrics offset");
+static_assert(sizeof(RawEnumFontRecord) == 0x1f0, "enum font record size");
+
+struct EnumFontFaceInfo {
+    std::u16string family;
+    std::u16string full_name;
+    std::u16string style;
+    std::u16string script;
+    uint32_t units_per_em = 2048;
+    uint16_t win_ascent = 0;
+    uint16_t win_descent = 0;
+    int16_t hhea_ascent = 0;
+    int16_t hhea_descent = 0;
+    uint16_t weight = 400;
+    int16_t avg_width = 0;
+    uint16_t fs_selection = 0;
+    uint16_t mac_style = 0;
+    uint32_t codepage1 = 0;
+    uint8_t charset = 0;
+    bool fixed_pitch = false;
+    std::string source_path;
+    uint32_t face_offset = 0;
+};
+
+uint16_t be16_at(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 2 > d.size()) return 0;
+    return static_cast<uint16_t>((static_cast<uint16_t>(d[off]) << 8) | d[off + 1]);
+}
+
+uint32_t be32_at(const std::vector<uint8_t>& d, size_t off) {
+    if (off + 4 > d.size()) return 0;
+    return (static_cast<uint32_t>(d[off]) << 24) |
+        (static_cast<uint32_t>(d[off + 1]) << 16) |
+        (static_cast<uint32_t>(d[off + 2]) << 8) |
+        static_cast<uint32_t>(d[off + 3]);
+}
+
+std::u16string decode_name_string(const uint8_t* p, size_t bytes, bool latin1) {
+    std::u16string out;
+    if (latin1) {
+        out.reserve(bytes);
+        for (size_t i = 0; i < bytes; ++i) out.push_back(static_cast<uint16_t>(p[i]));
+    } else {
+        out.reserve(bytes / 2);
+        for (size_t i = 0; i + 1 < bytes; i += 2) {
+            out.push_back(static_cast<uint16_t>((p[i] << 8) | p[i + 1]));
+        }
+    }
+    while (!out.empty() && (out.back() == u'\0' || out.back() == u' ')) out.pop_back();
+    return out;
+}
+
+void parse_name_table(const std::vector<uint8_t>& d, size_t off, size_t len,
+    std::u16string& family, std::u16string& full, std::u16string& style) {
+    if (off + 6 > d.size() || len < 6) return;
+    uint16_t count = be16_at(d, off + 2);
+    uint16_t string_off = be16_at(d, off + 4);
+    struct Best {
+        int score = -1;
+        std::u16string value;
+    };
+    Best b_family, b_typographic, b_full, b_style;
+    for (uint16_t i = 0; i < count; ++i) {
+        size_t rec = off + 6 + static_cast<size_t>(i) * 12;
+        if (rec + 12 > d.size()) break;
+        uint16_t pid = be16_at(d, rec);
+        uint16_t eid = be16_at(d, rec + 2);
+        uint16_t lid = be16_at(d, rec + 4);
+        uint16_t nid = be16_at(d, rec + 6);
+        uint16_t slen = be16_at(d, rec + 8);
+        uint16_t soff = be16_at(d, rec + 10);
+        if (nid != 1 && nid != 2 && nid != 4 && nid != 16) continue;
+        size_t src = off + string_off + soff;
+        if (src + slen > d.size()) continue;
+        int score = -1;
+        bool latin1 = false;
+        if (pid == 3 && (eid == 0 || eid == 1 || eid == 10)) {
+            score = 0x300 + (eid == 1 ? 0x20 : 0) + (lid == 0x0409 ? 0x10 : 0);
+        } else if (pid == 0) {
+            score = 0x200;
+        } else if (pid == 1 && eid == 0) {
+            score = 0x100 + (lid == 0 ? 0x10 : 0);
+            latin1 = true;
+        } else {
+            continue;
+        }
+        std::u16string value = decode_name_string(d.data() + src, slen, latin1);
+        if (value.empty()) continue;
+        Best* dst = nid == 1 ? &b_family :
+            nid == 16 ? &b_typographic :
+            nid == 4 ? &b_full : &b_style;
+        if (score > dst->score) {
+            dst->score = score;
+            dst->value = std::move(value);
+        }
+    }
+    family = !b_typographic.value.empty() ? b_typographic.value : b_family.value;
+    full = !b_full.value.empty() ? b_full.value : family;
+    style = !b_style.value.empty() ? b_style.value : std::u16string(u"Regular");
+}
+
+uint8_t charset_from_codepage_range(uint32_t cp1) {
+    if (cp1 & 0x80000000u) return 2;          // SYMBOL_CHARSET
+    if (cp1 & (1u << 18)) return 134;         // GB2312_CHARSET (936)
+    if (cp1 & (1u << 20)) return 136;         // CHINESEBIG5_CHARSET (950)
+    if (cp1 & (1u << 17)) return 128;         // SHIFTJIS_CHARSET (932)
+    if (cp1 & (1u << 19)) return 129;         // HANGUL_CHARSET (949)
+    if (cp1 & (1u << 0)) return 0;            // ANSI_CHARSET (1252)
+    if (cp1 & (1u << 2)) return 204;          // RUSSIAN_CHARSET (1251)
+    if (cp1 & (1u << 3)) return 161;          // GREEK_CHARSET (1253)
+    if (cp1 & (1u << 4)) return 162;          // TURKISH_CHARSET (1254)
+    if (cp1 & (1u << 5)) return 177;          // HEBREW_CHARSET (1255)
+    if (cp1 & (1u << 6)) return 178;          // ARABIC_CHARSET (1256)
+    if (cp1 & (1u << 7)) return 186;          // BALTIC_CHARSET (1257)
+    if (cp1 & (1u << 8)) return 163;          // VIETNAMESE_CHARSET (1258)
+    if (cp1 & (1u << 16)) return 222;         // THAI_CHARSET (874)
+    if (cp1 & (1u << 1)) return 238;          // EASTEUROPE_CHARSET (1250)
+    return 0;                                 // ANSI_CHARSET
+}
+
+std::u16string script_for_charset(uint8_t charset) {
+    switch (charset) {
+        case 2: return u"Symbol";
+        case 128: return u"Japanese";
+        case 129: return u"Korean";
+        case 134: return u"Chinese Simplified";
+        case 136: return u"Chinese Traditional";
+        case 161: return u"Greek";
+        case 162: return u"Turkish";
+        case 163: return u"Vietnamese";
+        case 177: return u"Hebrew";
+        case 178: return u"Arabic";
+        case 186: return u"Baltic";
+        case 204: return u"Cyrillic";
+        case 222: return u"Thai";
+        case 238: return u"Central European";
+        default: return u"Western";
+    }
+}
+
+void parse_sfnt_face(const std::vector<uint8_t>& d, size_t base,
+    const std::string& path, std::vector<EnumFontFaceInfo>& out) {
+    if (base + 12 > d.size()) return;
+    uint32_t sfnt = be32_at(d, base);
+    if (sfnt != 0x00010000u && sfnt != 0x4F54544Fu && sfnt != 0x74727565u) return;
+    uint16_t num_tables = be16_at(d, base + 4);
+    if (num_tables == 0 || num_tables > 512) return;
+    struct TableRef {
+        char tag[4];
+        size_t off;
+        size_t len;
+    };
+    std::vector<TableRef> tables;
+    tables.reserve(num_tables);
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        size_t rec = base + 12 + static_cast<size_t>(i) * 16;
+        if (rec + 16 > d.size()) break;
+        TableRef t{};
+        std::memcpy(t.tag, d.data() + rec, 4);
+        t.off = be32_at(d, rec + 8);
+        t.len = be32_at(d, rec + 12);
+        if (t.off > d.size()) continue;
+        if (t.len > d.size() - t.off) t.len = d.size() - t.off;
+        tables.push_back(t);
+    }
+    auto find_table = [&](const char tag[4]) -> const TableRef* {
+        for (const auto& t : tables) {
+            if (std::memcmp(t.tag, tag, 4) == 0) return &t;
+        }
+        return nullptr;
+    };
+    EnumFontFaceInfo face;
+    if (const auto* name = find_table("name")) {
+        parse_name_table(d, name->off, name->len, face.family, face.full_name, face.style);
+    }
+    if (face.family.empty()) return;
+    if (const auto* head = find_table("head")) {
+        uint16_t upem = be16_at(d, head->off + 18);
+        if (upem >= 16 && upem <= 16384) face.units_per_em = upem;
+        face.mac_style = be16_at(d, head->off + 44);
+    }
+    if (const auto* hhea = find_table("hhea")) {
+        face.hhea_ascent = static_cast<int16_t>(be16_at(d, hhea->off + 4));
+        face.hhea_descent = static_cast<int16_t>(be16_at(d, hhea->off + 6));
+    }
+    if (const auto* os2 = find_table("OS/2")) {
+        face.avg_width = static_cast<int16_t>(be16_at(d, os2->off + 2));
+        uint16_t weight = be16_at(d, os2->off + 4);
+        if (weight >= 1 && weight <= 1000) face.weight = weight;
+        face.fs_selection = be16_at(d, os2->off + 62);
+        face.win_ascent = be16_at(d, os2->off + 74);
+        face.win_descent = be16_at(d, os2->off + 76);
+        if (os2->len >= 86) face.codepage1 = be32_at(d, os2->off + 78);
+    }
+    if (const auto* post = find_table("post")) {
+        if (post->len >= 16) face.fixed_pitch = be32_at(d, post->off + 12) != 0;
+    }
+    face.charset = charset_from_codepage_range(face.codepage1);
+    face.script = script_for_charset(face.charset);
+    face.source_path = path;
+    face.face_offset = static_cast<uint32_t>(base);
+    out.push_back(std::move(face));
+}
+
+std::vector<EnumFontFaceInfo> installed_font_faces() {
+    static std::mutex mu;
+    static std::string cached_root;
+    static std::vector<EnumFontFaceInfo> cached;
+    static bool loaded = false;
+    std::lock_guard<std::mutex> lock(mu);
+    std::string root = NtVfs::instance().root();
+    if (loaded && cached_root == root) return cached;
+    cached.clear();
+    cached_root = root;
+    loaded = true;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::path(root) / "Windows" / "Fonts";
+    std::vector<fs::path> paths;
+    if (fs::is_directory(dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(dir,
+                 fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            std::error_code fec;
+            if (!entry.is_regular_file(fec) || fec) continue;
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") {
+                paths.push_back(entry.path());
+            }
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+    for (const auto& path : paths) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) continue;
+        ifs.seekg(0, std::ios::end);
+        std::streamoff size = ifs.tellg();
+        if (size <= 0 || size > 64 * 1024 * 1024) continue;
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> data(static_cast<size_t>(size));
+        ifs.read(reinterpret_cast<char*>(data.data()), size);
+        if (!ifs || data.size() < 12) continue;
+        const std::string path_utf8 = path.string();
+        if (std::memcmp(data.data(), "ttcf", 4) == 0) {
+            uint32_t n = be32_at(data, 8);
+            if (n > 256) n = 256;
+            for (uint32_t i = 0; i < n; ++i) {
+                parse_sfnt_face(data, be32_at(data, 12 + i * 4), path_utf8, cached);
+            }
+        } else {
+            parse_sfnt_face(data, 0, path_utf8, cached);
+        }
+    }
+    if (cached.empty()) {
+        EnumFontFaceInfo fallback;
+        fallback.family = u"Segoe UI";
+        fallback.full_name = u"Segoe UI";
+        fallback.style = u"Regular";
+        fallback.script = u"Western";
+        fallback.units_per_em = 2048;
+        fallback.win_ascent = 2210;
+        fallback.win_descent = 514;
+        fallback.avg_width = 1103;
+        fallback.charset = 0;
+        cached.push_back(std::move(fallback));
+    }
+    return cached;
+}
+
+void set_utf16_field(uint16_t* dst, size_t capacity, const std::u16string& src) {
+    size_t n = std::min(src.size(), capacity - 1);
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+    dst[n] = 0;
+}
+
+RawEnumFontRecord make_enum_font_record(const EnumFontFaceInfo& f) {
+    RawEnumFontRecord r{};
+    r.cb = sizeof(RawEnumFontRecord);
+    r.off = offsetof(RawEnumFontRecord, metrics);
+    r.flags = 4; // TRUETYPE_FONTTYPE
+    constexpr int32_t kPx = 12;
+    const int32_t upem = f.units_per_em ? static_cast<int32_t>(f.units_per_em) : 2048;
+    auto scale = [&](int64_t v) -> int32_t {
+        return static_cast<int32_t>((v * kPx + upem / 2) / upem);
+    };
+    int32_t ascent = 0, descent = 0;
+    if (f.win_ascent || f.win_descent) {
+        ascent = scale(f.win_ascent);
+        descent = scale(f.win_descent);
+    } else {
+        ascent = scale(f.hhea_ascent);
+        descent = scale(-static_cast<int32_t>(f.hhea_descent));
+    }
+    if (ascent <= 0) ascent = std::max<int32_t>(1, kPx - 2);
+    if (descent < 0) descent = 0;
+    const int32_t tm_height = std::max<int32_t>(1, ascent + descent);
+    int32_t avg = f.avg_width > 0 ? scale(f.avg_width) : std::max<int32_t>(4, kPx / 2);
+    if (avg < 1) avg = 4;
+    const int32_t max_width = std::max<int32_t>(avg, kPx);
+    const bool italic = (f.fs_selection & 0x0001u) || (f.mac_style & 0x0002u);
+    const bool bold = (f.fs_selection & 0x0020u) || (f.mac_style & 0x0001u) || f.weight >= 600;
+    const bool variable = !f.fixed_pitch;
+    const uint16_t weight = f.weight ? f.weight : 400;
+
+    r.lfHeight = -kPx;
+    r.lfWidth = 0;
+    r.lfEscapement = 0;
+    r.lfOrientation = 0;
+    r.lfWeight = weight;
+    r.lfItalic = italic ? 1 : 0;
+    r.lfUnderline = 0;
+    r.lfStrikeOut = 0;
+    r.lfCharSet = f.charset;
+    r.lfOutPrecision = 4; // OUT_TT_PRECIS
+    r.lfClipPrecision = 0;
+    r.lfQuality = 0;
+    r.lfPitchAndFamily = static_cast<uint8_t>(0x20 | (variable ? 2 : 1));
+    set_utf16_field(r.lfFaceName, 32, f.family);
+    set_utf16_field(r.elfFullName, 64, f.full_name.empty() ? f.family : f.full_name);
+    set_utf16_field(r.elfStyle, 32, f.style.empty() ? std::u16string(u"Regular") : f.style);
+    set_utf16_field(r.elfScript, 32, f.script.empty() ? std::u16string(u"Western") : f.script);
+    r.extra0 = 0;
+    r.extraCount = 0;
+
+    RawMetricsBlock& m = r.metrics;
+    m.unk0 = 0;
+    m.slowFirstChar = 0x0020;
+    m.slowLastChar = 0xFFFD;
+    m.tmHeight = tm_height;
+    m.tmAscent = ascent;
+    m.tmDescent = descent;
+    m.tmInternalLeading = 0;
+    m.tmExternalLeading = 0;
+    m.tmAveCharWidth = avg;
+    m.tmMaxCharWidth = max_width;
+    m.tmWeight = weight;
+    m.tmOverhang = 0;
+    m.tmDigitizedAspectX = 96;
+    m.tmDigitizedAspectY = 96;
+    m.tmFirstChar = 0x0020;
+    m.tmLastChar = 0xFFFD;
+    m.tmDefaultChar = 0x003F;
+    m.tmBreakChar = 0x0020;
+    m.tmItalic = italic ? 1 : 0;
+    m.tmUnderlined = 0;
+    m.tmStruckOut = 0;
+    m.tmPitchAndFamily = static_cast<uint8_t>(0x20 | 0x02 | 0x04 | (variable ? 0x01 : 0));
+    m.tmCharSet = f.charset;
+    m.ntmFlags = (italic ? 0x1u : 0u) | (bold ? 0x2u : 0u) |
+        ((!italic && !bold) ? 0x4u : 0u) | (variable ? 0x20u : 0u);
+    m.ntmSizeEM = static_cast<uint32_t>(upem);
+    m.ntmCellHeight = static_cast<uint32_t>(tm_height);
+    m.ntmAvgWidth = static_cast<uint32_t>(avg);
+    return r;
+}
+
+bool utf16_name_equals(const std::u16string& lhs, const std::u16string& rhs) {
+    if (lhs.size() != rhs.size()) return false;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        uint16_t a = lhs[i], b = rhs[i];
+        if (a >= u'A' && a <= u'Z') a = static_cast<uint16_t>(a + 32);
+        if (b >= u'A' && b <= u'Z') b = static_cast<uint16_t>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+std::string utf16_to_utf8_simple(const std::u16string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (uint16_t ch : s) {
+        if (ch < 0x80u) {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xE0u | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((ch >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+bool ascii_name_equals(const std::string& lhs, const std::string& rhs) {
+    if (lhs.size() != rhs.size()) return false;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(lhs[i]);
+        unsigned char b = static_cast<unsigned char>(rhs[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32);
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& data) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    ifs.seekg(0, std::ios::end);
+    std::streamoff size = ifs.tellg();
+    if (size <= 0 || size > 64 * 1024 * 1024) return false;
+    ifs.seekg(0, std::ios::beg);
+    data.resize(static_cast<size_t>(size));
+    ifs.read(reinterpret_cast<char*>(data.data()), size);
+    return static_cast<bool>(ifs);
+}
+} // namespace
+
+NTSTATUS sys_NtGdiEnumFonts(TrapFrame& tf) {
+    uint32_t enum_type = static_cast<uint32_t>(arg_at(tf, 1));
+    (void)enum_type;
+    uint32_t cch_face = static_cast<uint32_t>(arg_at(tf, 3));
+    uint64_t face_va = arg_at(tf, 4);
+    uint32_t charset = static_cast<uint32_t>(arg_at(tf, 5)) & 0xFFu;
+    uint64_t pcj_va = arg_at(tf, 6);
+    uint64_t buf_va = arg_at(tf, 7);
+    auto* pcj = reinterpret_cast<uint32_t*>(pcj_va);
+    if (!pcj || !writable_user_buffer(pcj, sizeof(uint32_t))) return 0;
+
+    std::u16string face_filter;
+    if (face_va > 0x10000ULL && cch_face > 0) {
+        uint32_t count = std::min<uint32_t>(cch_face, 64);
+        if (!readable_user_buffer(reinterpret_cast<const void*>(face_va),
+            static_cast<size_t>(count) * 2)) return 0;
+        const auto* chars = reinterpret_cast<const uint16_t*>(face_va);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint16_t ch = chars[i];
+            if (ch == 0) break;
+            face_filter.push_back(ch);
+        }
+        while (!face_filter.empty() && face_filter.back() == u' ') face_filter.pop_back();
+    }
+
+    std::vector<EnumFontFaceInfo> faces = installed_font_faces();
+    std::vector<const EnumFontFaceInfo*> selected;
+    for (const auto& face : faces) {
+        if (!face_filter.empty() &&
+            !utf16_name_equals(face.family, face_filter) &&
+            !utf16_name_equals(face.full_name, face_filter)) {
+            continue;
+        }
+        if (charset != 0 && charset != 1) {
+            if (face.charset != charset) continue;
+        }
+        selected.push_back(&face);
+    }
+
+    const size_t rec_size = sizeof(RawEnumFontRecord);
+    const uint64_t total = static_cast<uint64_t>(rec_size) * selected.size();
+    if (total > 0x100000ULL) return 0;
+    if (buf_va == 0) {
+        *pcj = static_cast<uint32_t>(total);
+        return 1;
+    }
+    if (total > 0 &&
+        !writable_user_buffer(reinterpret_cast<const void*>(buf_va),
+            static_cast<size_t>(total))) {
+        return 0;
+    }
+    auto* out = reinterpret_cast<uint8_t*>(buf_va);
+    for (size_t i = 0; i < selected.size(); ++i) {
+        RawEnumFontRecord record = make_enum_font_record(*selected[i]);
+        std::memcpy(out + i * rec_size, &record, rec_size);
+    }
+    *pcj = static_cast<uint32_t>(total);
+    return 1;
+}
+NTSTATUS sys_NtGdiGetFontData(TrapFrame& tf) {
+    uint64_t hdc = arg_at(tf, 0);
+    uint32_t tag = static_cast<uint32_t>(arg_at(tf, 1));
+    uint32_t offset = static_cast<uint32_t>(arg_at(tf, 2));
+    uint64_t buf_va = arg_at(tf, 3);
+    uint32_t cb = static_cast<uint32_t>(arg_at(tf, 4));
+    flush_batch(tf, hdc);
+    auto* dc = Win32kState::instance().get_gdi_object(hdc);
+    if (!dc || dc->type != 1) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+
+    std::string face_name = dc->font_name;
+    if (dc->sel_font != 0) {
+        if (auto* fobj = Win32kState::instance().get_gdi_object(dc->sel_font);
+            fobj && fobj->type == 0x0A && !fobj->font_name.empty()) {
+            face_name = fobj->font_name;
+        }
+    }
+    if (face_name.empty()) face_name = "Segoe UI";
+
+    const auto faces = installed_font_faces();
+    const EnumFontFaceInfo* match = nullptr;
+    for (const auto& face : faces) {
+        if (ascii_name_equals(face_name, utf16_to_utf8_simple(face.family)) ||
+            ascii_name_equals(face_name, utf16_to_utf8_simple(face.full_name))) {
+            match = &face;
+            break;
+        }
+    }
+    if (!match) {
+        for (const auto& face : faces) {
+            if (ascii_name_equals("Segoe UI", utf16_to_utf8_simple(face.family))) {
+                match = &face;
+                break;
+            }
+        }
+    }
+    if (!match && !faces.empty()) match = &faces.front();
+    if (!match || match->source_path.empty()) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+
+    std::vector<uint8_t> data;
+    if (!read_file_bytes(match->source_path, data)) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+
+    size_t table_off = 0;
+    size_t table_len = data.size();
+    if (tag != 0) {
+        size_t base = match->face_offset;
+        if (base + 12 > data.size()) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+        uint32_t sfnt = be32_at(data, base);
+        if (sfnt != 0x00010000u && sfnt != 0x4F54544Fu && sfnt != 0x74727565u)
+            return static_cast<NTSTATUS>(0xFFFFFFFFu);
+        uint16_t num_tables = be16_at(data, base + 4);
+        const char want[4] = {
+            static_cast<char>(tag & 0xFFu), static_cast<char>((tag >> 8) & 0xFFu),
+            static_cast<char>((tag >> 16) & 0xFFu), static_cast<char>((tag >> 24) & 0xFFu)};
+        bool found = false;
+        for (uint16_t i = 0; i < num_tables; ++i) {
+            size_t rec = base + 12 + static_cast<size_t>(i) * 16;
+            if (rec + 16 > data.size()) break;
+            if (std::memcmp(data.data() + rec, want, 4) == 0) {
+                table_off = be32_at(data, rec + 8);
+                table_len = be32_at(data, rec + 12);
+                found = true;
+                break;
+            }
+        }
+        if (!found || table_off > data.size()) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+        if (table_len > data.size() - table_off) table_len = data.size() - table_off;
+    }
+
+    if (buf_va == 0) return static_cast<NTSTATUS>(table_len);
+    if (offset >= table_len) return 0;
+    size_t to_copy = std::min<size_t>(cb, table_len - offset);
+    if (to_copy == 0) return 0;
+    if (!writable_user_buffer(reinterpret_cast<const void*>(buf_va), to_copy))
+        return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    std::memcpy(reinterpret_cast<void*>(buf_va), data.data() + table_off + offset, to_copy);
+    return static_cast<NTSTATUS>(to_copy);
+}
 NTSTATUS sys_NtGdiRectVisible(TrapFrame& /*tf*/) { return 1; }
 NTSTATUS sys_NtGdiGetNearestColor(TrapFrame& tf) {
     tf.x[0] = arg_at(tf, 1) & 0x00FFFFFFULL;
@@ -4106,7 +5060,7 @@ REGISTER_NT_SYSCALL(NtGdiCombineRgn, 0x1013, sys_NtGdiCombineRgn);
 REGISTER_NT_SYSCALL(NtGdiIntersectClipRect, 0x101E, sys_NtGdiIntersectClipRect);
 REGISTER_NT_SYSCALL(NtGdiExcludeClipRect, 0x1091, sys_NtGdiExcludeClipRect);
 REGISTER_NT_SYSCALL(NtGdiSetDIBitsToDeviceInternal, 0x1025, sys_NtGdiSetDIBitsToDeviceInternal);
-REGISTER_NT_SYSCALL(NtGdiExtSelectClipRgn, 0x1027, sys_NtGdiExtSelectClipRgn);
+REGISTER_NT_SYSCALL(NtGdiExtSelectClipRgn, 0x1029, sys_NtGdiExtSelectClipRgn);
 REGISTER_NT_SYSCALL(NtGdiGetDCObject, 0x1030, sys_NtGdiGetDCObject);
 REGISTER_NT_SYSCALL(NtGdiRectVisible, 0x102E, sys_NtGdiRectVisible);
 REGISTER_NT_SYSCALL(NtGdiGetNearestColor, 0x106A, sys_NtGdiGetNearestColor);
@@ -4196,6 +5150,9 @@ REGISTER_NT_SYSCALL(NtGdiSelectFont, 0x1213, sys_NtGdiSelectFont);
 REGISTER_NT_SYSCALL(NtGdiSetTextColor, 0x1214, sys_NtGdiSetTextColor);
 REGISTER_NT_SYSCALL(NtGdiSetBkColor, 0x1215, sys_NtGdiSetBkColor);
 REGISTER_NT_SYSCALL(NtGdiSetBkMode, 0x1216, sys_NtGdiSetBkMode);
+REGISTER_NT_SYSCALL(NtGdiSaveDC, 0x1036, sys_NtGdiSaveDC);
+REGISTER_NT_SYSCALL(NtGdiRestoreDC, 0x1035, sys_NtGdiRestoreDC);
+REGISTER_NT_SYSCALL(NtGdiSetLayout, 0x108E, sys_NtGdiSetLayout);
 REGISTER_NT_SYSCALL(NtGdiPatBlt, 0x1217, sys_NtGdiPatBlt);
 REGISTER_NT_SYSCALL(NtGdiMaskBlt, 0x1062, sys_NtGdiMaskBlt);
 REGISTER_NT_SYSCALL(NtGdiBitBlt, 0x1218, sys_NtGdiBitBlt);
@@ -4205,7 +5162,9 @@ REGISTER_NT_SYSCALL(NtGdiDrawStream, 0x105C, sys_NtGdiDrawStream);
 REGISTER_NT_SYSCALL(NtGdiAlphaBlend, 0x121B, sys_NtGdiAlphaBlend);
 REGISTER_NT_SYSCALL(NtGdiExtTextOutW, 0x121C, sys_NtGdiExtTextOutW);
 REGISTER_NT_SYSCALL(NtGdiPolyPatBlt, 0x121D, sys_NtGdiPolyPatBlt);
-REGISTER_NT_SYSCALL(NtGdiPolyPolyDraw, 0xFFFF, sys_NtGdiPolyPolyDraw);
+REGISTER_NT_SYSCALL(NtGdiLineTo, 0x103C, sys_NtGdiLineTo);
+REGISTER_NT_SYSCALL(NtGdiPolyPolyDraw, 0x1043, sys_NtGdiPolyPolyDraw);
+REGISTER_NT_SYSCALL(NtGdiRectangle, 0x1088, sys_NtGdiRectangle);
 REGISTER_NT_SYSCALL(NtGdiGetRealizationInfo, 0x12D7, sys_NtGdiGetRealizationInfo);
 }
 

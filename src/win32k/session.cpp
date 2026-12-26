@@ -200,7 +200,7 @@ SessionClient::~SessionClient() {
     if (alpc_thread_.joinable()) {
         {
             std::lock_guard lock(io_mutex_);
-            alpc_thread_.request_stop();
+            alpc_stop_ = true;
             wake_alpc_io();
         }
         alpc_cv_.notify_all();
@@ -415,9 +415,9 @@ void SessionClient::wake_alpc_io() {
     while (::write(alpc_wake_, &one, sizeof(one)) < 0 && errno == EINTR) {}
 }
 
-void SessionClient::run_alpc_io(std::stop_token stop) {
+void SessionClient::run_alpc_io() {
     std::unique_lock lock(io_mutex_);
-    while (!stop.stop_requested()) {
+    while (!alpc_stop_.load()) {
         if (!vm_requests_.empty()) {
             auto pkt = std::move(vm_requests_.front());
             vm_requests_.pop_front();
@@ -660,7 +660,7 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
         }
         if (fd_ < 0 || quit_requested_) {
             alpc_cv_.wait(lock, [&] {
-                return stop.stop_requested() || (fd_ >= 0 && !quit_requested_) ||
+                return alpc_stop_.load() || (fd_ >= 0 && !quit_requested_) ||
                     !vm_requests_.empty() || !wait_ready_.empty();
             });
             continue;
@@ -711,8 +711,9 @@ NTSTATUS SessionClient::ensure_io_thread() {
     if (!alpc_thread_.joinable()) {
         alpc_wake_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (alpc_wake_ < 0) return STATUS_NO_MEMORY;
+        alpc_stop_ = false;
         try {
-            alpc_thread_ = std::jthread([this](std::stop_token stop) { run_alpc_io(stop); });
+            alpc_thread_ = std::thread([this] { run_alpc_io(); });
         } catch (const std::system_error&) {
             ::close(alpc_wake_);
             alpc_wake_ = -1;

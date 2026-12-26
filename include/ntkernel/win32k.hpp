@@ -153,6 +153,7 @@ struct WindowInsets {
 struct Win32Window {
     uint64_t hwnd = 0;
     uint32_t owner_tid = 0;
+    uint32_t owner_pid = 0;
     uint64_t parent = 0;
     uint64_t owner_hwnd = 0;
     uint64_t menu_or_id = 0;
@@ -204,6 +205,27 @@ struct Win32Window {
     void resize_client(int32_t width, int32_t height);
 };
 
+struct GdiSavedDcState {
+    uint32_t id = 0;
+    uint64_t sel_font = 0;
+    uint64_t sel_brush = 0;
+    uint64_t sel_pen = 0;
+    uint32_t text_color = 0xFF000000u;
+    uint32_t bk_color = 0xFFFFFFFFu;
+    uint32_t dc_brush_color = 0xFFFFFFFFu;
+    uint32_t dc_pen_color = 0xFF000000u;
+    int32_t bk_mode = 2;
+    uint32_t text_align = 0;
+    int32_t win_org_x = 0;
+    int32_t win_org_y = 0;
+    int32_t vp_org_x = 0;
+    int32_t vp_org_y = 0;
+    bool bounds_enabled = false;
+    int32_t bounds[4] = {0, 0, 0, 0};
+    uint32_t layout = 0;
+    std::shared_ptr<const GdiClip> clip;
+};
+
 struct GdiObject {
     uint64_t handle = 0;
     uint32_t type = 0;
@@ -235,6 +257,9 @@ struct GdiObject {
     std::string font_name;
     int32_t font_height = 14;
     int32_t font_weight = 400;
+    uint32_t layout = 0;
+    uint32_t next_dc_state_id = 1;
+    std::vector<GdiSavedDcState> saved_dc_states;
 
     std::vector<uint32_t> pixels;
     uint64_t dib_bits_va = 0;

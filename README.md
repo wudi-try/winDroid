@@ -26,6 +26,45 @@ SCREENSHOTS (RK3588S, --trap=seccomp, bare Win32k framebuffer)
 
 ![winver on RK3588S](docs/screenshots/rk3588s_winver.png)
 
+ANDROID REAL-DEVICE VALIDATION (Huawei Maimang 6, Kirin 659, Android 8.0, ARMv8.0)
+
+Validated on a HUAWEI Maimang 6 (Cortex-A53, ARMv8.0 without LSE) with
+Windows 11 25H2 ARM64 26100.8037 binaries extracted from the official ISO.
+Magisk root is used for the session launcher's Unix socket; CLI tests run
+from an ordinary adb shell.
+
+![multi-process session on Maimang 6](docs/screenshots/maimang6_session.png)
+
+![notepad editing on Maimang 6](docs/screenshots/maimang6_notepad.png)
+
+![regedit recursive tree expansion on Maimang 6](docs/screenshots/maimang6_regedit.png)
+
+The Android smoke flow builds with the detected SDK NDK (API 26), pushes
+ntkernel, verifies `cmd.exe /c ver`, then optionally launches the root
+session server and checks winver/notepad/regedit compositing plus HTTP
+frame capture:
+
+    ./scripts/build_arm64.sh android
+    ./scripts/android_smoke.sh --device <serial> --session
+
+A standalone device regression run builds and executes the clean-room raw
+guests through the real `svc`/seccomp trap path on the connected device:
+
+    ./scripts/android_device_tests.sh --device <serial>
+
+It covers ARMv8.1 LSE CAS/CASP/LDAPR atomics, Win32k ABI contracts, raw
+Win32k/GDI GUI rendering with BMP pixel checks, file/process/system query
+contracts, and WNF notification/query tests.
+
+LSE CAS/CASP/LDAPR/atomic emulation in the trap engine lets the 26100.8037
+Segment Heap and LFH initialize on ARMv8.0; `NtGdiLineTo` and
+`NtUserQueryWindow` are implemented for comctl32/user32, and Win32k session
+text input and title-bar drag are verified on the device. Keyboard/mouse
+interaction also verified recursive regedit tree expansion
+(`HKEY_LOCAL_MACHINE\SYSTEM`) with comctl32 SysTreeView32/SysHeader32/
+SysListView32 rendering and default-value display, with a clean syscall log
+for the notepad and regedit startup paths.
+
 Current rendering honesty notes:
 - regedit.exe: Edit address bar, SysTreeView32, SysHeader32, and
   SysListView32 are all painted directly by Microsoft comctl32.dll v6
@@ -92,6 +131,11 @@ TESTING
 With an extracted Windows 11 ARM64 rootfs:
 
     WINDROID_WIN11_ROOT=./rootfs ./tests/run_tests.sh
+
+Android device smoke test (CLI, and optionally multi-process GUI session):
+
+    ./scripts/android_smoke.sh --device <serial>
+    ./scripts/android_smoke.sh --device <serial> --session
 
 NATIVE EXPLORER SHELL EXPERIMENT
 

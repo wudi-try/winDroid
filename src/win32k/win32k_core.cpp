@@ -1575,11 +1575,12 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(ws + 0x1C, &w.style, 4);
         std::memcpy(ws + 0x20, &w.hinstance, 8);
 
+        const uint8_t dialog_flag = (w.class_name == "#32770") ? 0x01u : 0x00u;
         if (w.wnd_proc != 0) {
-            ws[0x12] = w.is_ansi ? 0x08u : 0x00u;
+            ws[0x12] = (w.is_ansi ? 0x08u : 0x00u) | dialog_flag;
             std::memcpy(ws + 0x78, &w.wnd_proc, 8);
         } else {
-            ws[0x12] = 0x04u; // WF_SERVERSIDEPROC routes built-in controls to NtUserMessageCall
+            ws[0x12] = 0x04u | dialog_flag; // WF_SERVERSIDEPROC routes built-in controls to NtUserMessageCall
         }
 
         if (w.class_name == "#32770") {
@@ -1795,6 +1796,12 @@ uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {
                 }
             }
         }
+    }
+    if (new_parent == 0) w.style &= ~0x40000000u;
+    else w.style |= 0x40000000u;
+    if (w.wnd_struct) {
+        auto* ws = reinterpret_cast<uint8_t*>(w.wnd_struct);
+        std::memcpy(ws + 0x1C, &w.style, 4);
     }
     w.parent = new_parent;
     if (old_parent == 0 && new_parent != 0 && SessionClient::instance().is_connected()) {

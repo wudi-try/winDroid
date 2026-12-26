@@ -220,6 +220,28 @@ static void query_abi(H file) {
     CHECK(!io[0] && io[1] == 8 && got == 3);
     CHECK(!NtQueryInformationFile(file, io, qbuf, sizeof(qbuf), 4));
     CHECK(!io[0] && io[1] == 40);
+    U csflags = 0xdeadbeef;
+    io[0] = 123; io[1] = 456;
+    unsigned char rproto[44];
+    for (U i = 0; i < sizeof(rproto); ++i) rproto[i] = 0xa5;
+    CHECK(!NtQueryInformationFile(file, io, rproto, sizeof(rproto), 55));
+    CHECK(!io[0] && io[1] == sizeof(rproto) && rproto[0] == 1 && rproto[1] == 0 &&
+        rproto[2] == 44 && rproto[3] == 0 && rproto[4] == 0 && rproto[5] == 0 &&
+        rproto[6] == 0 && rproto[7] == 0);
+    io[0] = 123; io[1] = 456;
+    CHECK(NtQueryInformationFile(file, io, rproto, 23, 55) == 0xc0000004u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    CHECK(NtQueryInformationFile(file, io, 0, sizeof(rproto), 55) == 0xc0000005u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    io[0] = 123; io[1] = 456;
+    csflags = 0xdeadbeef;
+    CHECK(!NtQueryInformationFile(file, io, &csflags, sizeof(csflags), 71));
+    CHECK(!io[0] && io[1] == sizeof(csflags) && !csflags);
+    io[0] = 123; io[1] = 456;
+    CHECK(NtQueryInformationFile(file, io, &csflags, 2, 71) == 0xc0000004u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    CHECK(NtQueryInformationFile(file, io, 0, sizeof(csflags), 71) == 0xc0000005u);
+    CHECK(io[0] == 123 && io[1] == 456);
 }
 
 static void setinfo_abi(H rw) {
@@ -252,6 +274,21 @@ static void setinfo_abi(H rw) {
     CHECK(!io[0] && !io[1]);
     io[0] = 123; io[1] = 456;
     CHECK(NtSetInformationFile(rw, io, 0, sizeof(pos), 14) == 0xc0000005u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    U csflags = 0;
+    io[0] = 123; io[1] = 456;
+    CHECK(!NtSetInformationFile(rw, io, &csflags, sizeof(csflags), 71));
+    CHECK(!io[0] && !io[1]);
+    io[0] = 123; io[1] = 456;
+    CHECK(NtSetInformationFile(rw, io, &csflags, 2, 71) == 0xc0000004u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    CHECK(NtSetInformationFile(rw, io, 0, sizeof(csflags), 71) == 0xc0000005u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    csflags = 1;
+    CHECK(NtSetInformationFile(rw, io, &csflags, sizeof(csflags), 71) == 0xc00000bbu);
+    CHECK(io[0] == 123 && io[1] == 456);
+    csflags = 2;
+    CHECK(NtSetInformationFile(rw, io, &csflags, sizeof(csflags), 71) == 0xc000000du);
     CHECK(io[0] == 123 && io[1] == 456);
     U moved_size = sizeof(moved_name) - 2;
     uint8_t rb[128] = {0};

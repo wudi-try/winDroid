@@ -755,6 +755,9 @@ NTSTATUS create_local_guest_thread_impl(uint64_t start_routine, uint64_t start_p
         std::memcpy(teb_bytes + 0x78, cbytes + 0x78, 8);
         std::memcpy(teb_bytes + 0x800, cbytes + 0x800, 0x60);
     }
+    // Own the per-thread user32 client scratch blocks instead of sharing the
+    // parent's TEB pointers copied above.
+    init_teb_win32_client(*teb);
 
     if (skip_attach) {
         uint16_t stf = 0x0020u; // SameTebFlags.SkipThreadAttach
@@ -1693,6 +1696,57 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
         return STATUS_SUCCESS;
     };
 
+    if (info_class == 3) { // ProcessVmCounters
+        struct VM_COUNTERS_EX {
+            SIZE_T PeakVirtualSize;
+            SIZE_T VirtualSize;
+            ULONG PageFaultCount;
+            ULONG Padding0;
+            SIZE_T PeakWorkingSetSize;
+            SIZE_T WorkingSetSize;
+            SIZE_T QuotaPeakPagedPoolUsage;
+            SIZE_T QuotaPagedPoolUsage;
+            SIZE_T QuotaPeakNonPagedPoolUsage;
+            SIZE_T QuotaNonPagedPoolUsage;
+            SIZE_T PagefileUsage;
+            SIZE_T PeakPagefileUsage;
+            SIZE_T PrivatePageCount;
+            SIZE_T PrivateUsage;
+        };
+        static_assert(sizeof(VM_COUNTERS_EX) == 0x68);
+        constexpr ULONG kMinVmCounters = 0x60;
+        if (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))
+            return STATUS_ACCESS_VIOLATION;
+        if (ret_len) *ret_len = sizeof(VM_COUNTERS_EX);
+        if (buf_len < kMinVmCounters) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf) return STATUS_ACCESS_VIOLATION;
+        const ULONG write_len = std::min<ULONG>(buf_len, sizeof(VM_COUNTERS_EX));
+        if (!writable_user_buffer(buf, write_len)) return STATUS_ACCESS_VIOLATION;
+        if (NTSTATUS status = validate_process(); status != STATUS_SUCCESS) return status;
+
+        unsigned long total_pages = 0, resident_pages = 0;
+        if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
+            if (std::fscanf(f, "%lu %lu", &total_pages, &resident_pages) != 2)
+                total_pages = resident_pages = 0;
+            std::fclose(f);
+        }
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) page_size = 4096;
+        const SIZE_T page = static_cast<SIZE_T>(page_size);
+        VM_COUNTERS_EX vm{};
+        vm.VirtualSize = static_cast<SIZE_T>(total_pages) * page;
+        vm.PeakVirtualSize = vm.VirtualSize;
+        vm.WorkingSetSize = static_cast<SIZE_T>(resident_pages) * page;
+        vm.PeakWorkingSetSize = vm.WorkingSetSize;
+        vm.PagefileUsage = vm.VirtualSize >= vm.WorkingSetSize
+            ? vm.VirtualSize - vm.WorkingSetSize : 0;
+        vm.PeakPagefileUsage = vm.PagefileUsage;
+        vm.PrivatePageCount = vm.WorkingSetSize;
+        vm.PrivateUsage = vm.WorkingSetSize;
+        std::memcpy(buf, &vm, write_len);
+        return STATUS_SUCCESS;
+    }
+
     if (info_class == ProcessBasicInformation) {
         struct PROCESS_BASIC_INFORMATION {
             NTSTATUS ExitStatus;
@@ -1963,6 +2017,18 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
         if (ret_len) *ret_len = kMitigationInfoSize;
         return STATUS_SUCCESS;
     }
+    if (info_class == 86) {
+        // ProcessEnclaveInformation: no enclave support; report type NONE.
+        constexpr ULONG kEnclaveInfoSize = 176;
+        if (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))
+            return STATUS_ACCESS_VIOLATION;
+        if (ret_len) *ret_len = kEnclaveInfoSize;
+        if (buf_len < kEnclaveInfoSize) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, kEnclaveInfoSize)) return STATUS_ACCESS_VIOLATION;
+        if (NTSTATUS status = validate_process(); status != STATUS_SUCCESS) return status;
+        std::memset(buf, 0, kEnclaveInfoSize);
+        return STATUS_SUCCESS;
+    }
     if (info_class == ProcessProtectionInformation) {
         if (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))
             return STATUS_ACCESS_VIOLATION;
@@ -1981,7 +2047,9 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
     static std::atomic<uint64_t> reported{0};
     const uint64_t bit = uint64_t{1} << (info_class < 63 ? info_class : 63);
     if (!(reported.fetch_or(bit) & bit))
-        std::fprintf(stderr, "[ntkernel] NtQueryInformationProcess class %u not implemented\n", info_class);
+        std::fprintf(stderr, "[ntkernel] NtQueryInformationProcess class %u not implemented len=%u buf=%p ret=%p lr=0x%llx\n",
+            info_class, buf_len, static_cast<void*>(buf), static_cast<void*>(ret_len),
+            static_cast<unsigned long long>(tf.x[30]));
     return STATUS_INVALID_INFO_CLASS;
 }
 
@@ -1996,6 +2064,24 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
         if (!target_proc) return STATUS_INVALID_HANDLE;
         if (target_proc->type != NtObjectType::Process)
             return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+
+    constexpr ULONG ProcessDefaultHardErrorMode = 12;
+    if (info_class == ProcessDefaultHardErrorMode) {
+        if (buf_len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !readable_user_buffer(buf, sizeof(ULONG)))
+            return STATUS_ACCESS_VIOLATION;
+        return STATUS_SUCCESS;
+    }
+
+    if (info_class == 112) {
+        // New process state-change handle registration is not emulated.
+        if (buf_len != sizeof(HANDLE)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, sizeof(HANDLE)))
+            return STATUS_ACCESS_VIOLATION;
+        const uint64_t zero = 0;
+        std::memcpy(buf, &zero, sizeof(zero));
+        return STATUS_NOT_SUPPORTED;
     }
 
     constexpr ULONG ProcessBasePriority = 5;
@@ -2209,8 +2295,15 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
 
     static std::atomic<uint64_t> reported{0};
     const uint64_t bit = uint64_t{1} << (info_class < 63 ? info_class : 63);
-    if (!(reported.fetch_or(bit) & bit))
-        std::fprintf(stderr, "[ntkernel] NtSetInformationProcess class %u not implemented\n", info_class);
+    if (!(reported.fetch_or(bit) & bit)) {
+        unsigned long long v0 = 0, v1 = 0;
+        if (buf && buf_len >= 8 && readable_user_buffer(buf, 8))
+            std::memcpy(&v0, buf, 8);
+        if (buf && buf_len >= 16 && readable_user_buffer(buf, 16))
+            std::memcpy(&v1, buf + 8, 8);
+        std::fprintf(stderr, "[ntkernel] NtSetInformationProcess class %u not implemented len=%u v0=0x%llx v1=0x%llx lr=0x%llx\n",
+            info_class, buf_len, v0, v1, static_cast<unsigned long long>(tf.x[30]));
+    }
     return STATUS_INVALID_INFO_CLASS;
 }
 

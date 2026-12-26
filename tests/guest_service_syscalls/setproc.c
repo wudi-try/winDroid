@@ -21,8 +21,17 @@ void Entry(void) {
     uint8_t buf[0x60] = {0};
     CHECK(NtSetInformationProcess((H)-1, 0x7ffe, buf, sizeof(buf)) == 0xc0000003u);
     CHECK(NtSetInformationProcess((H)-1, 0, buf, sizeof(buf)) == 0xc0000003u);
-    CHECK(NtSetInformationProcess((H)-1, 12, buf, 4) == 0xc0000003u);
     CHECK(NtSetInformationProcess(0x7fffffffu, 5, buf, 4) == 0xc0000008u);
+
+    U hard_error_mode = 0;
+    CHECK(!NtSetInformationProcess((H)-1, 12, &hard_error_mode, sizeof(hard_error_mode)));
+    CHECK(NtSetInformationProcess((H)-1, 12, &hard_error_mode, 3) == 0xc0000004u);
+    CHECK(NtSetInformationProcess((H)-1, 12, 0, sizeof(hard_error_mode)) == 0xc0000005u);
+    H state_change = 0x123456789abcdef0ull;
+    CHECK(NtSetInformationProcess((H)-1, 112, &state_change, sizeof(state_change)) == 0xc00000bbu);
+    CHECK(state_change == 0);
+    CHECK(NtSetInformationProcess((H)-1, 112, &state_change, 4) == 0xc0000004u);
+    CHECK(NtSetInformationProcess((H)-1, 112, 0, sizeof(state_change)) == 0xc0000005u);
 
     H assignment[2] = {0x12345678, 0};
     CHECK(NtSetInformationProcess((H)-1, 9, assignment, 8) == 0xc0000004u);
@@ -92,5 +101,5 @@ void Entry(void) {
     CHECK(!NtSetInformationProcess((H)-1, 0x23, tls, sizeof(tls)));
     CHECK(NtSetInformationProcess((H)-1, 0x23, tls, sizeof(tls) - 1) == 0xc0000004u);
     CHECK(NtSetInformationProcess((H)-1, 0x23, 0, sizeof(tls)) == 0xc0000004u);
-    PASS("NtSetInformationProcess classes 5/12/29/49/52/54/0x23/unknown");
+    PASS("NtSetInformationProcess classes 5/12/29/49/52/54/0x23/unknown/112");
 }

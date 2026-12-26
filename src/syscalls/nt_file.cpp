@@ -1212,6 +1212,44 @@ NTSTATUS query_information_file(TrapFrame& tf) {
         iosb->Information = 8;
         return STATUS_SUCCESS;
     }
+    if (info_cls == 55) {
+        // FileRemoteProtocolInformation: this VFS is local (protocol NONE).
+        struct FILE_REMOTE_PROTOCOL_INFO {
+            USHORT StructureVersion;
+            USHORT StructureSize;
+            ULONG Protocol;
+            USHORT ProtocolMajorVersion;
+            USHORT ProtocolMinorVersion;
+            USHORT ProtocolRevision;
+            USHORT Reserved;
+            ULONG Flags;
+            ULONG CommonReserved;
+            uint8_t ProtocolSpecific[20];
+        };
+        static_assert(sizeof(FILE_REMOTE_PROTOCOL_INFO) == 44);
+        if (buf_len < 24) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        FILE_REMOTE_PROTOCOL_INFO info{};
+        info.StructureVersion = 1;
+        info.StructureSize = static_cast<USHORT>(std::min<size_t>(buf_len, sizeof(info)));
+        info.Protocol = 0;
+        const size_t write_len = std::min<size_t>(buf_len, sizeof(info));
+        std::memset(buf, 0, write_len);
+        std::memcpy(buf, &info, write_len);
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = write_len;
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 71) {
+        // FileCaseSensitiveInformation: this VFS matches names case-insensitively.
+        if (buf_len < sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        const ULONG flags = 0;
+        std::memcpy(buf, &flags, sizeof(flags));
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = sizeof(flags);
+        return STATUS_SUCCESS;
+    }
     if (info_cls == 9) return query_file_name(*obj, buf, buf_len, 0, iosb);
     if (info_cls == 14) {
         if (buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
@@ -1501,6 +1539,19 @@ NTSTATUS sys_NtSetInformationFile(TrapFrame& tf) {
             iosb->Information = 0;
         }
         return status;
+    }
+
+    if (info_cls == 71) {
+        // FileCaseSensitiveInformation: only the default case-insensitive mode is supported.
+        if (buf_len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !readable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        ULONG flags = 0;
+        std::memcpy(&flags, buf, sizeof(flags));
+        if (flags > 1) return STATUS_INVALID_PARAMETER;
+        if (flags) return STATUS_NOT_SUPPORTED;
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = 0;
+        return STATUS_SUCCESS;
     }
 
     if (info_cls == 14) {

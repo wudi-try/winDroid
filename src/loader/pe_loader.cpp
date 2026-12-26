@@ -748,6 +748,7 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     std::memcpy(teb_bytes + 0x2A8, &actctx_flags, 4);
     std::memcpy(teb_bytes + 0x2AC, &next_cookie, 4);
     std::memcpy(teb_bytes + 0x2C8, &actctx_base, 8);
+    init_teb_win32_client(*ctx.teb);
 
     return true;
 }

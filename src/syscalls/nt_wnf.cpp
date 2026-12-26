@@ -80,8 +80,10 @@ NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULON
     // Nonpersistent well-known names
     constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
     const auto decoded = name ^ key;
-    if ((decoded & 0x43F) != 1 || ((decoded >> 6) & 15) > 1)
-        return unsupported("name lifetime, scope or persistence");
+    // Well-known names use the system lifetime marker; scope (bits 6-9) and
+    // the permanent bit (bit 10) may vary (e.g. system/session/explicit).
+    if ((decoded & 0x3F) != 1)
+        return unsupported("state name marker");
 
     auto& reg = RegistryManager::instance();
     uint32_t hive = 0, cell = 0;

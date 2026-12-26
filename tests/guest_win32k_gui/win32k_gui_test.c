@@ -107,7 +107,7 @@ DEFINE_NT_SYSCALL(NtUserOpenClipboard_raw, 0x10BD)
 DEFINE_NT_SYSCALL(NtUserSetClipboardData_raw, 0x10BE)
 DEFINE_NT_SYSCALL(NtUserEmptyClipboard_raw, 0x10E5)
 DEFINE_NT_SYSCALL(NtUserGetClipboardData_raw, 0x10E6)
-DEFINE_NT_SYSCALL(NtUserConvertMemHandle_raw, 0x10EA)
+DEFINE_NT_SYSCALL(NtUserConvertMemHandle_raw, 0x10E9)
 DEFINE_NT_SYSCALL(NtUserProcessConnect_raw, 0x1100)
 DEFINE_NT_SYSCALL(NtUserGetProcessWindowStation_raw, 0x101F)
 DEFINE_NT_SYSCALL(NtUserGetThreadDesktop_raw, 0x107B)
@@ -135,6 +135,7 @@ DEFINE_NT_SYSCALL(NtUserInitThreadCoreMessagingIocp2_raw, 0x1496)
 DEFINE_NT_SYSCALL(NtUserMsgWaitForMultipleObjectsEx_raw, 0x14CC)
 DEFINE_NT_SYSCALL(NtUserSetProgmanWindow_raw, 0x1564)
 DEFINE_NT_SYSCALL(NtUserSetShellWindowEx_raw, 0x1568)
+DEFINE_NT_SYSCALL(NtUserSetDialogPointer_raw, 0x153B)
 DEFINE_NT_SYSCALL(NtUserSystemParametersInfo_raw, 0x1105)
 
 typedef uint64_t DibCall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -150,7 +151,7 @@ DEFINE_NT_SYSCALL(NtGdiMaskBlt_raw, 0x1062)
 DEFINE_NT_SYSCALL(NtGdiIntersectClipRect_raw, 0x101E)
 DEFINE_NT_SYSCALL(NtGdiExcludeClipRect_raw, 0x1091)
 DEFINE_NT_SYSCALL(NtGdiGetAppClipBox_raw, 0x103E)
-DEFINE_NT_SYSCALL(NtGdiExtSelectClipRgn_raw, 0x1027)
+DEFINE_NT_SYSCALL(NtGdiExtSelectClipRgn_raw, 0x1029)
 DEFINE_NT_SYSCALL(NtGdiGetRandomRgn_raw, 0x1026)
 DEFINE_NT_SYSCALL(NtGdiCreateRectRgn_raw, 0x107C)
 DEFINE_NT_SYSCALL(NtGdiGetRgnBox_raw, 0x1060)
@@ -177,6 +178,9 @@ DEFINE_NT_SYSCALL(NtGdiAlphaBlend_raw, 0x121B)
 DEFINE_NT_SYSCALL(NtGdiExtTextOutW_raw, 0x121C)
 DEFINE_NT_SYSCALL(NtGdiPolyPatBlt_raw, 0x121D)
 DEFINE_NT_SYSCALL(NtGdiGetGlyphOutline_raw, 0x12C7)
+DEFINE_NT_SYSCALL(NtGdiSaveDC_raw, 0x1036)
+DEFINE_NT_SYSCALL(NtGdiRestoreDC_raw, 0x1035)
+DEFINE_NT_SYSCALL(NtGdiSetLayout_raw, 0x108E)
 
 static void write_msg(HANDLE h_out, const char* s) {
     uint64_t len = 0;
@@ -845,6 +849,86 @@ static ProbeWindowProc get_guest_wndproc(const uint8_t* conn, HANDLE hwnd) {
     __builtin_memcpy(&table, conn + 0x10, sizeof(table));
     const uint64_t wnd = *(const uint64_t*)(table + ((hwnd & 0xffff) * 32));
     return (ProbeWindowProc)*(const uint64_t*)(wnd + 0x78);
+}
+
+static volatile uint64_t dialog_drawitem_seen;
+
+static uint64_t dialog_drawitem_proc(HANDLE hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    if (msg == 0x002B && wp == 0x69 && lp) {
+        const uint8_t* d = (const uint8_t*)lp;
+        const uint64_t hdc = *(const uint64_t*)(d + 32);
+        const int32_t right = *(const int32_t*)(d + 48);
+        const uint64_t item_data = *(const uint64_t*)(d + 56);
+        if (*(const uint32_t*)(d + 4) == 0x69 && *(const uint32_t*)(d + 8) == 2 &&
+            *(const uint32_t*)(d + 16) == 0x11 && hdc == 0x12345678ULL &&
+            right == 260 && item_data == 0x8877665544332211ULL) {
+            dialog_drawitem_seen = hwnd;
+            return 0x13572468ULL;
+        }
+    }
+    return 0;
+}
+
+static void check_dialog_drawitem(HANDLE out) {
+    HANDLE dlg = create_probe_window("DialogDrawItemProbe", "", 0);
+    if (!dlg) fail_test(out, "WM_DRAWITEM dialog fixture creation failed", 70);
+    NtUserSetWindowLongPtr_raw(dlg, (uint64_t)-4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t dlg_info[2] = { (uint64_t)dialog_drawitem_proc, 0 };
+    if (!NtUserSetDialogPointer_raw(dlg, (uint64_t)dlg_info, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(out, "NtUserSetDialogPointer failed", 71);
+    }
+    uint8_t dis[64];
+    for (int i = 0; i < 64; ++i) dis[i] = 0;
+    *(uint32_t*)(dis + 0) = 1;
+    *(uint32_t*)(dis + 4) = 0x69;
+    *(uint32_t*)(dis + 8) = 2;
+    *(uint32_t*)(dis + 12) = 5;
+    *(uint32_t*)(dis + 16) = 0x11;
+    *(uint64_t*)(dis + 24) = 0x20019ULL;
+    *(uint64_t*)(dis + 32) = 0x12345678ULL;
+    *(int32_t*)(dis + 40) = 1;
+    *(int32_t*)(dis + 44) = 2;
+    *(int32_t*)(dis + 48) = 260;
+    *(int32_t*)(dis + 52) = 24;
+    *(uint64_t*)(dis + 56) = 0x8877665544332211ULL;
+    uint64_t res = NtUserMessageCall_raw(dlg, 0x002B, 0x69, (uint64_t)dis,
+        0, 0x02B1, 0, 0, 0, 0, 0, 0);
+    if (res != 0x13572468ULL || dialog_drawitem_seen != dlg) {
+        fail_test(out, "WM_DRAWITEM dialog dispatch mismatch", 72);
+    }
+    write_msg(out, "[PASS] WM_DRAWITEM dispatched to dialog procedure with intact DRAWITEMSTRUCT\n");
+}
+
+static void check_dc_save_restore(HANDLE out, HANDLE hdc) {
+    NtGdiSetTextColor_raw(hdc, 0x00202020u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t saved1 = NtGdiSaveDC_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!saved1) fail_test(out, "NtGdiSaveDC returned 0", 73);
+    NtGdiSetTextColor_raw(hdc, 0x00404040u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t saved2 = NtGdiSaveDC_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!saved2 || saved2 == saved1) fail_test(out, "NtGdiSaveDC duplicate state id", 74);
+    NtGdiSetTextColor_raw(hdc, 0x00606060u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!NtGdiRestoreDC_raw(hdc, (uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(out, "NtGdiRestoreDC relative failed", 75);
+    }
+    if ((uint32_t)NtGdiSetTextColor_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0x00404040u) {
+        fail_test(out, "NtGdiRestoreDC relative color mismatch", 76);
+    }
+    if (!NtGdiRestoreDC_raw(hdc, saved1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(out, "NtGdiRestoreDC absolute failed", 77);
+    }
+    if ((uint32_t)NtGdiSetTextColor_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0x00202020u ||
+        NtGdiRestoreDC_raw(hdc, saved1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(out, "NtGdiRestoreDC absolute color or stack mismatch", 78);
+    }
+    if (!NtGdiSaveDC_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(out, "NtGdiSaveDC layout fixture failed", 79);
+    }
+    uint32_t old_layout = (uint32_t)NtGdiSetLayout_raw(hdc, (uint64_t)-1LL, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (old_layout != 0 ||
+        (uint32_t)NtGdiSetLayout_raw(hdc, (uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 1) {
+        fail_test(out, "NtGdiSetLayout roundtrip mismatch", 90);
+    }
+    write_msg(out, "[PASS] DC SaveDC/RestoreDC state stack and SetLayout preserved\n");
 }
 
 static void check_wndproc_probe(HANDLE out, const uint8_t* conn) {
@@ -1521,6 +1605,7 @@ void GuiTestEntry(void* peb_arg) {
         fail_test(h_out, "NtGdiGetGlyphOutline metrics mismatch", 54);
     }
     check_pointer_guards(h_out, hdc);
+    check_dc_save_restore(h_out, (HANDLE)hdc);
 
     NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
@@ -1547,6 +1632,7 @@ void GuiTestEntry(void* peb_arg) {
     paint_canvas(h_out, "Overhang descendant paint failed", 85, over_b, 0x0000E000u, 80, 140);
 
     check_wndproc_probe(h_out, user_conn);
+    check_dialog_drawitem(h_out);
     check_get_class_info_ex(h_out, (uint8_t*)teb);
     check_wm_erase_background(h_out);
     check_folder_imagelist_probe(h_out, user_conn);

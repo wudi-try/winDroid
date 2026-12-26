@@ -17,6 +17,9 @@ WB_EXE="${WB_DIR}/win32_workbench.exe"
 MT_DIR="${ROOT_DIR}/tests/guest_win32_mt_regedit"
 MT_EXE="${MT_DIR}/win32_mt_regedit.exe"
 
+LSE_DIR="${ROOT_DIR}/tests/guest_lse_atomic"
+LSE_EXE="${LSE_DIR}/lse_atomic.exe"
+
 SANDBOX_DIR="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX_DIR}"' EXIT
 
@@ -42,6 +45,7 @@ ensure_guest "$GUEST_DIR" "$GUEST_EXE" "$GUEST_DLL" "$GUEST_HIVE"
 ensure_guest "$GUI_DIR" "$GUI_EXE"
 ensure_guest "$WB_DIR" "$WB_EXE"
 ensure_guest "$MT_DIR" "$MT_EXE"
+ensure_guest "$LSE_DIR" "$LSE_EXE"
 
 mkdir -p "${SANDBOX_DIR}/Windows/System32/config"
 cp "${GUEST_DLL}" "${SANDBOX_DIR}/test_dll.dll"
@@ -70,6 +74,10 @@ if [[ "$(uname -m)" == "aarch64" ]]; then
   ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" --trap=seccomp "${GUEST_EXE}"
 fi
 bash "${ROOT_DIR}/tests/guest_peb_strings/run.sh" "${NTKERNEL}"
+if [[ "$(uname -m)" == "aarch64" ]]; then
+  echo "[test] Verifying ARMv8.1 LSE atomic/CAS/LDAPR emulation"
+  ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" --trap=seccomp "${LSE_EXE}"
+fi
 
 echo ""
 echo "[test] Verifying sandbox file created by Windows guest:"
@@ -174,6 +182,7 @@ if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; th
   bash "${ROOT_DIR}/tests/guest_token_privileges/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_impersonation/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_process_abi/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_gdi_font_data/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_sync_abi/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_wait_packet/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_threadwait/run.sh" "$WIN11_ROOT" "$NTKERNEL"

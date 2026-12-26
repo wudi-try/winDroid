@@ -284,7 +284,7 @@ private:
         ReplyMode mode = ReplyMode::Immediate, uint64_t generation = 0);
     void enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes, int in_fd = -1);
     NTSTATUS ensure_io_thread();
-    void run_alpc_io(std::stop_token stop);
+    void run_alpc_io();
     void wake_alpc_io();
     void receive_once(int timeout_ms, int wake_fd = -1);
     void deliver_send(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
@@ -313,7 +313,8 @@ private:
     std::vector<std::pair<uint64_t, bool>> wait_ready_;
     std::deque<AsyncPacket> vm_requests_;
     std::condition_variable_any alpc_cv_;
-    std::jthread alpc_thread_;
+    std::thread alpc_thread_;
+    std::atomic<bool> alpc_stop_{false};
     int alpc_wake_ = -1;
     uint64_t alpc_dispatching_ = 0;
     std::atomic<uint64_t> generation_{1};

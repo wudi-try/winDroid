@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -26,13 +27,46 @@ inline uint64_t align_down(uint64_t v, size_t a) {
     return v & ~(static_cast<uint64_t>(a) - 1);
 }
 
+// Highest host user address plus one, derived from the current /proc/self/maps
+// footprint rounded up to a power of two.  This keeps guest VA allocations
+// below TASK_SIZE on hosts with 39-bit (or smaller) user VA spaces.
+uint64_t detect_host_va_top() {
+    uint64_t max_end = 0;
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (maps) {
+        char* line = nullptr;
+        size_t capacity = 0;
+        while (getline(&line, &capacity, maps) > 0) {
+            const char* dash = std::strchr(line, '-');
+            if (!dash) continue;
+            uint64_t end = 0;
+            const auto result = std::from_chars(dash + 1, line + std::strlen(line), end, 16);
+            if (result.ec == std::errc{} && end > max_end) max_end = end;
+        }
+        std::free(line);
+        std::fclose(maps);
+    }
+    uint64_t top = 0x0000000100000000ULL;
+    while (top <= max_end && top < 0x0001000000000000ULL) top <<= 1;
+    return top;
+}
+
+uint64_t win_va_limit() {
+    static const uint64_t limit = []() -> uint64_t {
+        const uint64_t host_top = detect_host_va_top();
+        if (host_top <= 0x0000000100000000ULL) return 0x00007FFFFFFE0000ULL;
+        return std::min<uint64_t>(0x00007FFFFFFE0000ULL, host_top - 0x10000ULL);
+    }();
+    return limit;
+}
+
 std::mutex write_mutex;
 std::vector<PendingUserWrite*> pending_writes;
 std::mutex g_host_maps_mu;
 std::vector<VmRegion> g_host_maps;
 bool g_host_maps_valid = false;
 std::mutex g_win_va_mu;
-std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
+std::atomic<uint64_t> g_win_va_cursor{0};
 struct WinVaFreeRange {
     uint64_t base = 0;
     size_t size = 0;
@@ -184,11 +218,14 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
         return p;
     }
 
+    const uint64_t va_limit = win_va_limit();
+    const uint64_t va_start = align_down(va_limit, gran);
     for (int attempt = 0; attempt < 64; ++attempt) {
         uint64_t cur = g_win_va_cursor.load(std::memory_order_relaxed);
+        if (cur == 0) cur = va_start;
         uint64_t step = align_up(map_size + gran, gran);
-        if (cur <= 0x0000010000000000ULL + step) {
-            cur = 0x00006F0000000000ULL;
+        if (cur <= 0x0000000100000000ULL + step) {
+            cur = va_start;
         }
         uint64_t candidate = align_down(cur - map_size, gran);
         g_win_va_cursor.store(candidate, std::memory_order_relaxed);
@@ -198,14 +235,26 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
             continue;
         }
         uint64_t addr = reinterpret_cast<uint64_t>(p);
-        if (addr < 0x00007FFFFFFE0000ULL && (addr & (gran - 1)) == 0) {
+        if (addr >= 0x10000 && addr < va_limit && (addr & (gran - 1)) == 0) {
             return p;
         }
         host_munmap(p, map_size);
     }
 
-    uint64_t fallback = align_down(g_win_va_cursor.fetch_sub(align_up(map_size + gran, gran)) - map_size, gran);
+    uint64_t step = align_up(map_size + gran, gran);
+    uint64_t current = g_win_va_cursor.load(std::memory_order_relaxed);
+    if (current == 0) current = va_start;
+    if (current <= step) return MAP_FAILED;
+    uint64_t fallback = align_down(current - step - map_size, gran);
+    if (fallback < 0x10000 || fallback >= va_limit || map_size > va_limit - fallback)
+        return MAP_FAILED;
+    g_win_va_cursor.store(fallback, std::memory_order_relaxed);
     void* p = host_mmap(reinterpret_cast<void*>(fallback), map_size, prot, flags | MAP_FIXED_NOREPLACE, fd, offset);
+    if (p == MAP_FAILED) return p;
+    if (reinterpret_cast<uint64_t>(p) != fallback || (fallback & (gran - 1)) != 0) {
+        host_munmap(p, map_size);
+        return MAP_FAILED;
+    }
     return p;
 }
 
@@ -283,7 +332,8 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
     }
 
     if (mapped == MAP_FAILED ||
-        reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL ||
+        reinterpret_cast<uint64_t>(mapped) >= win_va_limit() ||
+        reinterpret_cast<uint64_t>(mapped) < 0x10000 ||
         (reinterpret_cast<uint64_t>(mapped) & (kGranularity - 1)) != 0) {
         if (mapped != MAP_FAILED) {
             host_munmap(mapped, reserve_size);

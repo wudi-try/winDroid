@@ -25,6 +25,8 @@ public:
     bool has_codepoint(uint32_t cp) const { return map_codepoint(cp) != 0; }
 
     bool render_glyph(uint32_t cp, int pixel_height, GlyphBitmap& out) const;
+    bool render_glyph_id(uint32_t glyph_id, int pixel_height, GlyphBitmap& out) const;
+    uint32_t codepoint_for_glyph(uint32_t glyph_id) const;
 
     int ascent_px(int pixel_height) const;
     int descent_px(int pixel_height) const;
@@ -83,6 +85,9 @@ public:
 
     const GlyphBitmap& get_glyph(uint32_t codepoint, int pixel_height, bool symbol = false);
 
+    const GlyphBitmap& get_glyph_by_index(uint32_t glyph_index, int pixel_height,
+        const std::string& family_hint = "", bool symbol = false);
+
     int measure_text_width(const std::string& utf8, int pixel_height, bool symbol = false);
 
     int measure_codepoint_advance(uint32_t codepoint, int pixel_height, bool symbol = false);
@@ -96,6 +101,17 @@ public:
         bool underline = false,
         const GdiClip* clip = nullptr,
         bool symbol = false);
+
+    int draw_glyph_index_line(uint32_t* dst, int dst_w, int dst_h,
+        int x, int y_top,
+        const uint16_t* glyphs, size_t count,
+        int pixel_height,
+        uint32_t argb_color,
+        bool bold,
+        bool underline,
+        const GdiClip* clip,
+        bool symbol,
+        const std::string& family_hint);
 
     void draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
         int bx, int by, int bw, int bh,
@@ -115,6 +131,8 @@ private:
     bool initialized_ = false;
     TrueTypeFont marlett_;
     std::vector<TrueTypeFont> fonts_;
+    std::vector<std::string> font_names_;
     std::unordered_map<uint64_t, GlyphBitmap> cache_;
+    std::unordered_map<uint64_t, GlyphBitmap> glyph_id_cache_;
 };
 }

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace ntkernel {
 using NTSTATUS = int32_t;
@@ -315,6 +316,21 @@ static_assert(sizeof(TEB) == 0x1800);
 inline void init_teb_string(TEB& teb) {
     teb.StaticUnicodeString = {0, sizeof(teb.StaticUnicodeBuffer), 0,
         reinterpret_cast<PVOID>(teb.StaticUnicodeBuffer)};
+}
+
+// Initialize the per-thread user32 client state that user32's ClientThreadSetup
+// fills in on Windows (TEB+0x910 client state, +0x918 per-thread message block).
+// Requires at least 0x1000 bytes of TEB storage so the scratch block at +0x920
+// stays in range.
+inline void init_teb_win32_client(TEB& teb) {
+    auto* bytes = reinterpret_cast<uint8_t*>(&teb);
+    std::memset(bytes + 0x920, 0, 0x20);
+
+    const uint64_t msg_block = reinterpret_cast<uint64_t>(bytes + 0x920);
+    std::memcpy(bytes + 0x918, &msg_block, 8);
+
+    const uint32_t client_state = 2;
+    std::memcpy(bytes + 0x910, &client_state, 4);
 }
 
 inline constexpr uint16_t IMAGE_DOS_SIGNATURE = 0x5A4D;

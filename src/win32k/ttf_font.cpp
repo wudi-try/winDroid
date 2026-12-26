@@ -314,6 +314,61 @@ uint32_t TrueTypeFont::map_codepoint(uint32_t cp) const {
     return 0;
 }
 
+uint32_t TrueTypeFont::codepoint_for_glyph(uint32_t glyph_id) const {
+    if (!loaded_ || glyph_id == 0 || glyph_id >= num_glyphs_) return 0;
+    if (cmap_sub12_ != 0) {
+        uint32_t ngroups = u32(cmap_sub12_ + 12);
+        size_t base = cmap_sub12_ + 16;
+        for (uint32_t i = 0; i < ngroups; ++i) {
+            size_t g = base + static_cast<size_t>(i) * 12;
+            if (g + 12 > buf_.size()) break;
+            uint32_t start_cp = u32(g);
+            uint32_t end_cp = u32(g + 4);
+            uint32_t start_gid = u32(g + 8);
+            if (glyph_id >= start_gid && glyph_id - start_gid <= end_cp - start_cp)
+                return start_cp + (glyph_id - start_gid);
+        }
+    }
+    auto reverse_format4 = [&](uint32_t sub) -> uint32_t {
+        if (sub == 0) return 0;
+        uint16_t seg_count = u16(sub + 6) / 2;
+        size_t end_codes = sub + 14;
+        size_t start_codes = end_codes + 2 + static_cast<size_t>(seg_count) * 2;
+        size_t id_deltas = start_codes + static_cast<size_t>(seg_count) * 2;
+        size_t id_roffsets = id_deltas + static_cast<size_t>(seg_count) * 2;
+        for (uint16_t s = 0; s < seg_count; ++s) {
+            uint16_t start_c = u16(start_codes + static_cast<size_t>(s) * 2);
+            uint16_t end_c = u16(end_codes + static_cast<size_t>(s) * 2);
+            if (start_c == 0xFFFFu && end_c == 0xFFFFu) break;
+            int16_t delta = s16(id_deltas + static_cast<size_t>(s) * 2);
+            size_t ro_pos = id_roffsets + static_cast<size_t>(s) * 2;
+            uint16_t ro = u16(ro_pos);
+            if (ro == 0) {
+                uint16_t cp = static_cast<uint16_t>((glyph_id - static_cast<uint16_t>(delta)) & 0xFFFFu);
+                if (cp >= start_c && cp <= end_c) return cp;
+            } else {
+                for (uint32_t cp = start_c; cp <= end_c; ++cp) {
+                    size_t addr = ro_pos + ro + static_cast<size_t>(cp - start_c) * 2;
+                    uint16_t raw = u16(addr);
+                    if (raw == 0) continue;
+                    uint16_t gid = static_cast<uint16_t>((raw + static_cast<uint16_t>(delta)) & 0xFFFFu);
+                    if (gid == glyph_id) return cp;
+                }
+            }
+        }
+        return 0;
+    };
+    if (cmap_sub4_ != 0) {
+        if (uint32_t cp = reverse_format4(cmap_sub4_)) return cp;
+    }
+    if (cmap_sym4_ != 0) {
+        if (uint32_t cp = reverse_format4(cmap_sym4_)) {
+            return cp >= 0xF000u ? (cp - 0xF000u) : cp;
+        }
+    }
+    return 0;
+}
+
 uint32_t TrueTypeFont::glyph_offset(uint32_t glyph_id, uint32_t& out_len) const {
     out_len = 0;
     if (glyph_id >= num_glyphs_) return 0;
@@ -567,11 +622,15 @@ bool TrueTypeFont::collect_glyph_segments(uint32_t glyph_id,
 }
 
 bool TrueTypeFont::render_glyph(uint32_t cp, int pixel_height, GlyphBitmap& out) const {
-    out = GlyphBitmap{};
     if (!loaded_ || pixel_height <= 0) return false;
-
     uint32_t gid = map_codepoint(cp);
     if (gid == 0) return false;
+    return render_glyph_id(gid, pixel_height, out);
+}
+
+bool TrueTypeFont::render_glyph_id(uint32_t gid, int pixel_height, GlyphBitmap& out) const {
+    out = GlyphBitmap{};
+    if (!loaded_ || pixel_height <= 0 || gid == 0 || gid >= num_glyphs_) return false;
 
     uint16_t adv_fu = 0;
     int16_t lsb_fu = 0;
@@ -673,8 +732,10 @@ void FontEngine::init(const std::string& sandbox_root, const std::string& custom
     if (initialized_ && custom_font_path.empty()) return;
     initialized_ = true;
     fonts_.clear();
+    font_names_.clear();
     marlett_ = TrueTypeFont{};
     cache_.clear();
+    glyph_id_cache_.clear();
 
     if (!sandbox_root.empty()) {
         for (const char* name : {"/Windows/Fonts/marlett.ttf", "/Windows/Fonts/Marlett.ttf"}) {
@@ -684,31 +745,32 @@ void FontEngine::init(const std::string& sandbox_root, const std::string& custom
         }
     }
 
-    std::vector<std::string> candidates;
+    std::vector<std::pair<std::string, std::string>> candidates;
     if (!custom_font_path.empty()) {
-        candidates.push_back(custom_font_path);
+        candidates.push_back({custom_font_path, ""});
     }
     if (!sandbox_root.empty()) {
-        candidates.push_back(sandbox_root + "/Windows/Fonts/segoeui.ttf");
-        candidates.push_back(sandbox_root + "/Windows/Fonts/msyh.ttc");
-        candidates.push_back(sandbox_root + "/Windows/Fonts/simhei.ttf");
-        candidates.push_back(sandbox_root + "/Windows/Fonts/SegoeIcons.ttf");
-        candidates.push_back(sandbox_root + "/Windows/Fonts/segmdl2.ttf");
+        candidates.push_back({sandbox_root + "/Windows/Fonts/segoeui.ttf", "Segoe UI"});
+        candidates.push_back({sandbox_root + "/Windows/Fonts/msyh.ttc", "Microsoft YaHei"});
+        candidates.push_back({sandbox_root + "/Windows/Fonts/simhei.ttf", "SimHei"});
+        candidates.push_back({sandbox_root + "/Windows/Fonts/SegoeIcons.ttf", "Segoe Fluent Icons"});
+        candidates.push_back({sandbox_root + "/Windows/Fonts/segmdl2.ttf", "Segoe MDL2 Assets"});
     }
-    candidates.push_back("/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf");
-    candidates.push_back("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf");
-    candidates.push_back("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
-    candidates.push_back("/system/fonts/Roboto-Regular.ttf");
-    candidates.push_back("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf");
-    candidates.push_back("/usr/share/fonts/truetype/droid/DroidSansFallback.ttf");
-    candidates.push_back("/system/fonts/DroidSansFallback.ttf");
+    candidates.push_back({"/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf", "Carlito"});
+    candidates.push_back({"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "Noto Sans"});
+    candidates.push_back({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVu Sans"});
+    candidates.push_back({"/system/fonts/Roboto-Regular.ttf", "Roboto"});
+    candidates.push_back({"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "Droid Sans Fallback"});
+    candidates.push_back({"/usr/share/fonts/truetype/droid/DroidSansFallback.ttf", "Droid Sans Fallback"});
+    candidates.push_back({"/system/fonts/DroidSansFallback.ttf", "Droid Sans Fallback"});
 
-    for (const auto& p : candidates) {
+    for (const auto& [p, family] : candidates) {
         std::error_code ec;
         if (!std::filesystem::exists(p, ec)) continue;
         TrueTypeFont ttf;
         if (ttf.load_file(p)) {
             fonts_.push_back(std::move(ttf));
+            font_names_.push_back(family);
         }
     }
 }
@@ -799,6 +861,68 @@ const GlyphBitmap& FontEngine::get_glyph(uint32_t codepoint, int pixel_height, b
     return ins->second;
 }
 
+const GlyphBitmap& FontEngine::get_glyph_by_index(uint32_t glyph_index, int pixel_height,
+    const std::string& family_hint, bool symbol) {
+    if (!initialized_) init("");
+    pixel_height = std::clamp(pixel_height, 8, 96);
+    auto norm = [](const std::string& s) {
+        std::string out;
+        for (unsigned char c : s) {
+            if (c == ' ' || c == '\t') continue;
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            out.push_back(static_cast<char>(c));
+        }
+        return out;
+    };
+    const std::string hint = norm(family_hint);
+    int slot = -1;
+    if (symbol && marlett_.is_loaded()) {
+        slot = -2;
+    } else if (!hint.empty()) {
+        for (size_t i = 0; i < font_names_.size(); ++i) {
+            const std::string name = norm(font_names_[i]);
+            if (name.empty()) continue;
+            if (hint == name || hint.find(name) != std::string::npos ||
+                name.find(hint) != std::string::npos) {
+                slot = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    const uint64_t slot_key = (slot == -2) ? 1ULL : (slot >= 0 ? static_cast<uint64_t>(slot) + 2ULL : 0ULL);
+    uint64_t key = (slot_key << 56) |
+        (static_cast<uint64_t>(pixel_height) << 32) | glyph_index;
+    auto it = glyph_id_cache_.find(key);
+    if (it != glyph_id_cache_.end()) return it->second;
+
+    GlyphBitmap bmp{};
+    bool rendered = false;
+    auto try_font = [&](int index) -> bool {
+        if (index == -2) return marlett_.is_loaded() &&
+            marlett_.render_glyph_id(glyph_index, pixel_height, bmp);
+        if (index < 0 || static_cast<size_t>(index) >= fonts_.size()) return false;
+        return fonts_[static_cast<size_t>(index)].render_glyph_id(glyph_index, pixel_height, bmp);
+    };
+    if (slot >= -2 && slot < static_cast<int>(fonts_.size()) && (slot == -2 || slot >= 0))
+        rendered = try_font(slot);
+    if (!rendered) {
+        for (size_t i = 0; i < fonts_.size(); ++i) {
+            if (try_font(static_cast<int>(i))) { rendered = true; break; }
+        }
+    }
+    if (!rendered) {
+        uint32_t cp = '?';
+        if (slot >= 0 && static_cast<size_t>(slot) < fonts_.size())
+            cp = fonts_[static_cast<size_t>(slot)].codepoint_for_glyph(glyph_index);
+        else if (slot == -2)
+            cp = marlett_.codepoint_for_glyph(glyph_index);
+        if (cp == 0) cp = '?';
+        bmp = make_fallback_ascii(cp, pixel_height);
+    }
+    auto [ins, _] = glyph_id_cache_.emplace(key, std::move(bmp));
+    return ins->second;
+}
+
 int FontEngine::measure_text_width(const std::string& utf8, int pixel_height, bool symbol) {
     int w = 0;
     for (uint32_t cp : utf8_to_codepoints(utf8)) {
@@ -854,6 +978,51 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
         pen_x += g.advance + (bold ? 1 : 0);
     }
 
+    int drawn_w = pen_x - x;
+    if (underline && drawn_w > 0) {
+        int uy = baseline_y + 2;
+        for (int ux = x; ux < x + drawn_w; ++ux) {
+            if (!clip || clip->contains(ux, uy))
+                blend_pixel_argb(dst, dst_w, dst_h, ux, uy, argb_color, 230);
+        }
+    }
+    return drawn_w;
+}
+
+int FontEngine::draw_glyph_index_line(uint32_t* dst, int dst_w, int dst_h,
+    int x, int y_top,
+    const uint16_t* glyphs, size_t count,
+    int pixel_height,
+    uint32_t argb_color,
+    bool bold,
+    bool underline,
+    const GdiClip* clip,
+    bool symbol,
+    const std::string& family_hint) {
+    if (!dst || !glyphs || count == 0) return 0;
+    if (!initialized_) init("");
+    const int render_height = std::clamp(pixel_height, 8, 96);
+    int baseline_y = y_top + static_cast<int>(std::lround(render_height * 0.82f));
+    int pen_x = x;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t gid = glyphs[i];
+        if (gid == 0) continue;
+        const auto& g = get_glyph_by_index(gid, render_height, family_hint, symbol);
+        for (int gy = 0; gy < g.height; ++gy) {
+            const uint8_t* src_row = g.alpha.data() + static_cast<size_t>(gy) * g.width;
+            for (int gx = 0; gx < g.width; ++gx) {
+                uint8_t cov = src_row[gx];
+                if (!cov) continue;
+                int px = pen_x + g.x_offset + gx;
+                int py = baseline_y + g.y_offset + gy;
+                if (!clip || clip->contains(px, py))
+                    blend_pixel_argb(dst, dst_w, dst_h, px, py, argb_color, cov);
+                if (bold && (!clip || clip->contains(px + 1, py)))
+                    blend_pixel_argb(dst, dst_w, dst_h, px + 1, py, argb_color, cov * 3 / 4);
+            }
+        }
+        pen_x += g.advance + (bold ? 1 : 0);
+    }
     int drawn_w = pen_x - x;
     if (underline && drawn_w > 0) {
         int uy = baseline_y + 2;

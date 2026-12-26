@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -97,6 +98,233 @@ void sigtrap_handler(int /*sig*/, siginfo_t* /*info*/, void* uctx) {
 #endif
 }
 
+#if defined(__aarch64__)
+// ARMv8.1 LSE atomics (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/
+// SWP, CAS/CASP, LDAPR) trap as SIGILL on ARMv8.0 cores such as Cortex-A53.
+// Windows 11 ARM64 user-mode binaries are built with LSE, so emulate them.
+
+template <typename T>
+bool lse_atomic_rmw(uint64_t addr, T operand, uint32_t opc, bool is_swp,
+    int order, T& old_out) {
+    T* p = reinterpret_cast<T*>(addr);
+    T cur = __atomic_load_n(p, __ATOMIC_RELAXED);
+    for (;;) {
+        T next = cur;
+        if (is_swp) {
+            next = operand;
+        } else {
+            switch (opc) {
+            case 0: next = static_cast<T>(cur + operand); break;
+            case 1: next = static_cast<T>(cur & ~operand); break;
+            case 2: next = static_cast<T>(cur ^ operand); break;
+            case 3: next = static_cast<T>(cur | operand); break;
+            case 4: {
+                using S = std::make_signed_t<T>;
+                next = (static_cast<S>(cur) >= static_cast<S>(operand)) ?
+                    cur : static_cast<T>(operand);
+                break;
+            }
+            case 5: {
+                using S = std::make_signed_t<T>;
+                next = (static_cast<S>(cur) <= static_cast<S>(operand)) ?
+                    cur : static_cast<T>(operand);
+                break;
+            }
+            case 6:
+                next = (static_cast<std::make_unsigned_t<T>>(cur) >=
+                    static_cast<std::make_unsigned_t<T>>(operand)) ?
+                    cur : static_cast<T>(operand);
+                break;
+            case 7:
+                next = (static_cast<std::make_unsigned_t<T>>(cur) <=
+                    static_cast<std::make_unsigned_t<T>>(operand)) ?
+                    cur : static_cast<T>(operand);
+                break;
+            default: return false;
+            }
+        }
+        if (__atomic_compare_exchange_n(p, &cur, next, false, order, __ATOMIC_RELAXED)) {
+            old_out = cur;
+            return true;
+        }
+    }
+}
+
+int lse_order_acquire_release(bool acquire, bool release) {
+    if (acquire && release) return __ATOMIC_ACQ_REL;
+    if (acquire) return __ATOMIC_ACQUIRE;
+    if (release) return __ATOMIC_RELEASE;
+    return __ATOMIC_RELAXED;
+}
+
+int lse_failure_order(bool acquire) {
+    return acquire ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED;
+}
+
+bool emulate_lse_insn(ucontext_t* uc, uint32_t insn) {
+    auto reg = [&](uint32_t n) -> uint64_t {
+        return n == 31 ? 0 : uc->uc_mcontext.regs[n];
+    };
+    auto reg_sp = [&](uint32_t n) -> uint64_t {
+        return n == 31 ? static_cast<uint64_t>(uc->uc_mcontext.sp) : uc->uc_mcontext.regs[n];
+    };
+    auto set_reg = [&](uint32_t n, uint64_t value) {
+        if (n < 31) uc->uc_mcontext.regs[n] = value;
+    };
+
+
+    // LDAPR{,B,H} <Wt>, [<Xn|SP>] (encoded in the reserved SWP space).
+    if ((insn & 0x3FFFFC00u) == 0x38BFC000u) {
+        const uint32_t size = insn >> 30;
+        const uint64_t addr = reg_sp((insn >> 5) & 0x1Fu);
+        const uint32_t rt = insn & 0x1Fu;
+        uint64_t value = 0;
+        switch (size) {
+        case 0: { uint8_t v = 0; std::memcpy(&v, reinterpret_cast<const void*>(addr), 1); value = v; break; }
+        case 1: { uint16_t v = 0; std::memcpy(&v, reinterpret_cast<const void*>(addr), 2); value = v; break; }
+        case 2: { uint32_t v = 0; std::memcpy(&v, reinterpret_cast<const void*>(addr), 4); value = v; break; }
+        default: { uint64_t v = 0; std::memcpy(&v, reinterpret_cast<const void*>(addr), 8); value = v; break; }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        set_reg(rt, value);
+        uc->uc_mcontext.pc += 4;
+        return true;
+    }
+
+    // LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP family.
+    if ((insn & 0x3F200C00u) == 0x38200000u) {
+        const uint32_t size = insn >> 30;
+        const bool acquire = ((insn >> 23) & 1u) != 0;
+        const bool release = ((insn >> 22) & 1u) != 0;
+        const uint32_t rs = (insn >> 16) & 0x1Fu;
+        const bool is_swp = ((insn >> 15) & 1u) != 0;
+        const uint32_t opc = (insn >> 12) & 7u;
+        if (is_swp && opc != 0) return false;
+        const uint64_t addr = reg_sp((insn >> 5) & 0x1Fu);
+        const uint32_t rt = insn & 0x1Fu;
+        const int order = lse_order_acquire_release(acquire, release);
+        const uint64_t operand = reg(rs);
+        uint64_t old = 0;
+        switch (size) {
+        case 0: {
+            uint8_t o = 0;
+            if (!lse_atomic_rmw<uint8_t>(addr, static_cast<uint8_t>(operand), opc, is_swp, order, o)) return false;
+            old = o;
+            break;
+        }
+        case 1: {
+            uint16_t o = 0;
+            if (!lse_atomic_rmw<uint16_t>(addr, static_cast<uint16_t>(operand), opc, is_swp, order, o)) return false;
+            old = o;
+            break;
+        }
+        case 2: {
+            uint32_t o = 0;
+            if (!lse_atomic_rmw<uint32_t>(addr, static_cast<uint32_t>(operand), opc, is_swp, order, o)) return false;
+            old = o;
+            break;
+        }
+        default: {
+            uint64_t o = 0;
+            if (!lse_atomic_rmw<uint64_t>(addr, operand, opc, is_swp, order, o)) return false;
+            old = o;
+            break;
+        }
+        }
+        set_reg(rt, old);
+        uc->uc_mcontext.pc += 4;
+        return true;
+    }
+
+    // CAS{B,H,,} / CASA / CASL / CASAL family.
+    if ((insn & 0x3FA07C00u) == 0x08A07C00u) {
+        const uint32_t size = insn >> 30;
+        const bool acquire = ((insn >> 22) & 1u) != 0;
+        const bool release = ((insn >> 15) & 1u) != 0;
+        const uint32_t rs = (insn >> 16) & 0x1Fu;
+        const uint32_t rn = (insn >> 5) & 0x1Fu;
+        const uint32_t rt = insn & 0x1Fu;
+        const uint64_t addr = reg_sp(rn);
+        const int order = lse_order_acquire_release(acquire, release);
+        const int fail_order = lse_failure_order(acquire);
+        const uint64_t expected_in = reg(rs);
+        const uint64_t desired_in = reg(rt);
+        uint64_t loaded = 0;
+        switch (size) {
+        case 0: {
+            uint8_t expected = static_cast<uint8_t>(expected_in);
+            if (!__atomic_compare_exchange_n(reinterpret_cast<uint8_t*>(addr), &expected,
+                    static_cast<uint8_t>(desired_in), false, order, fail_order)) {}
+            loaded = expected;
+            break;
+        }
+        case 1: {
+            uint16_t expected = static_cast<uint16_t>(expected_in);
+            __atomic_compare_exchange_n(reinterpret_cast<uint16_t*>(addr), &expected,
+                static_cast<uint16_t>(desired_in), false, order, fail_order);
+            loaded = expected;
+            break;
+        }
+        case 2: {
+            uint32_t expected = static_cast<uint32_t>(expected_in);
+            __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(addr), &expected,
+                static_cast<uint32_t>(desired_in), false, order, fail_order);
+            loaded = expected;
+            break;
+        }
+        default: {
+            uint64_t expected = expected_in;
+            __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(addr), &expected,
+                desired_in, false, order, fail_order);
+            loaded = expected;
+            break;
+        }
+        }
+        set_reg(rs, loaded);
+        uc->uc_mcontext.pc += 4;
+        return true;
+    }
+
+    // CASP / CASPA / CASPL / CASPAL pair compare-and-swap.
+    if ((insn & 0x3FA07C00u) == 0x08207C00u) {
+        const uint32_t size = insn >> 30;
+        if (size > 1) return false;
+        const bool acquire = ((insn >> 22) & 1u) != 0;
+        const bool release = ((insn >> 15) & 1u) != 0;
+        const uint32_t rs = (insn >> 16) & 0x1Fu;
+        const uint32_t rn = (insn >> 5) & 0x1Fu;
+        const uint32_t rt = insn & 0x1Fu;
+        if ((rs & 1u) || (rt & 1u) || rs == 31) return false;
+        const uint64_t addr = reg_sp(rn);
+        const int order = lse_order_acquire_release(acquire, release);
+        const int fail_order = lse_failure_order(acquire);
+        if (size == 0) {
+            const uint64_t expected_in = (reg(rs) & 0xFFFFFFFFULL) | ((reg(rs + 1) & 0xFFFFFFFFULL) << 32);
+            const uint64_t desired_in = (reg(rt) & 0xFFFFFFFFULL) | ((reg(rt + 1) & 0xFFFFFFFFULL) << 32);
+            uint64_t expected = expected_in;
+            __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(addr), &expected,
+                desired_in, false, order, fail_order);
+            set_reg(rs, expected & 0xFFFFFFFFULL);
+            set_reg(rs + 1, expected >> 32);
+        } else {
+            using u128 = unsigned __int128;
+            const u128 expected_in = static_cast<u128>(reg(rs)) |
+                (static_cast<u128>(reg(rs + 1)) << 64);
+            const u128 desired_in = static_cast<u128>(reg(rt)) |
+                (static_cast<u128>(reg(rt + 1)) << 64);
+            u128 expected = expected_in;
+            __atomic_compare_exchange_n(reinterpret_cast<u128*>(addr), &expected,
+                desired_in, false, order, fail_order);
+            set_reg(rs, static_cast<uint64_t>(expected));
+            set_reg(rs + 1, static_cast<uint64_t>(expected >> 64));
+        }
+        uc->uc_mcontext.pc += 4;
+        return true;
+    }
+    return false;
+}
+#endif
+
 void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
 #if defined(__aarch64__)
     auto* uc = reinterpret_cast<ucontext_t*>(uctx);
@@ -158,6 +386,9 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
                     static_cast<uint64_t>(ts.tv_nsec);
             }
             uc->uc_mcontext.pc += 4;
+            return;
+        }
+        if (emulate_lse_insn(uc, insn)) {
             return;
         }
     }

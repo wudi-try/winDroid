@@ -413,6 +413,7 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
         return r;
     uint64_t addr = arg_at(tf, 1);
     ULONG info_cls = static_cast<ULONG>(arg_at(tf, 2));
+    if (info_cls == 8) info_cls = 0; // MemoryPrivilegedBasicInformation uses MBI layout
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
     size_t buf_len = static_cast<size_t>(arg_at(tf, 4));
     auto* ret_len = reinterpret_cast<size_t*>(arg_at(tf, 5));
@@ -532,6 +533,40 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
         mii.ImageFlags = 0;
         if (ret_len) *ret_len = sizeof(MEMORY_IMAGE_INFORMATION);
         std::memcpy(buf, &mii, sizeof(mii));
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 4) {
+        // MemoryWorkingSetExInformation: array of {PVOID VirtualAddress; ULONG_PTR Flags}.
+        // Every mapped page is reported as valid with its Win32 protection; unmapped
+        // entries keep Valid=0.
+        if (!buf || buf_len < 16) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        const size_t count = buf_len / 16;
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t* ent = buf + i * 16;
+            uint64_t va = 0;
+            std::memcpy(&va, ent, sizeof(va));
+            uint64_t flags = 0;
+            uint64_t img_base = 0;
+            size_t img_sz = 0;
+            if (VirtualMemoryManager::instance().find_image(va, img_base, img_sz)) {
+                flags = 1u | (static_cast<uint64_t>(PAGE_EXECUTE_READ & 0x7FFu) << 4);
+            } else {
+                uint64_t vbase = 0;
+                size_t vsz = 0;
+                std::string vpath;
+                VmRegion reg{};
+                if (VirtualMemoryManager::instance().find_view(va, vbase, vsz, vpath)) {
+                    flags = 1u | (static_cast<uint64_t>(PAGE_READONLY & 0x7FFu) << 4);
+                } else if (VirtualMemoryManager::instance().query(va, reg) == STATUS_SUCCESS &&
+                           (reg.state & MEM_COMMIT)) {
+                    flags = 1u | (static_cast<uint64_t>(reg.protect & 0x7FFu) << 4);
+                }
+            }
+            std::memcpy(ent + 8, &flags, sizeof(flags));
+        }
+        if (ret_len) *ret_len = count * 16;
         return STATUS_SUCCESS;
     }
 
