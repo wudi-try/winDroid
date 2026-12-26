@@ -89,3 +89,44 @@ windroid_call_guest4:
     ldp x29, x30, [sp], #112
     ret
     .size windroid_call_guest4, .-windroid_call_guest4
+
+    .align 4
+    .global windroid_call_guest7
+    .type windroid_call_guest7, %function
+windroid_call_guest7:
+    ldp x11, x12, [sp]
+    stp x29, x30, [sp, #-112]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    str x18, [sp, #96]
+
+    mov x19, sp
+    mov x9, x0
+    mov x10, x1
+    and x10, x10, #~0xF
+    mov x18, x2 // teb, do not touch
+    mov x0, x3
+    mov x1, x4
+    mov x2, x5
+    mov x3, x6
+    mov x4, x7
+    mov x5, x11
+    mov x6, x12
+
+    mov sp, x10
+    blr x9
+
+    mov sp, x19
+    ldr x18, [sp, #96]
+    ldp x27, x28, [sp, #80]
+    ldp x25, x26, [sp, #64]
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #112
+    ret
+    .size windroid_call_guest7, .-windroid_call_guest7

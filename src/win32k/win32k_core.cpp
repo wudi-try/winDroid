@@ -1078,6 +1078,41 @@ void Win32kState::reply_callback(Win32Callback call) {
     notify_all_sync_waiters();
 }
 
+uint64_t Win32kState::add_event_hook(uint32_t event_min, uint32_t event_max,
+    uint64_t proc, uint32_t pid, uint32_t tid, uint32_t flags) {
+    std::lock_guard lock(state_mu_);
+    Win32EventHook hook{};
+    hook.handle = next_event_hook_handle_++;
+    hook.event_min = event_min;
+    hook.event_max = event_max;
+    hook.proc = proc;
+    hook.pid = pid;
+    hook.tid = tid;
+    hook.flags = flags;
+    event_hooks_.push_back(hook);
+    return hook.handle;
+}
+
+bool Win32kState::remove_event_hook(uint64_t handle) {
+    std::lock_guard lock(state_mu_);
+    auto it = std::find_if(event_hooks_.begin(), event_hooks_.end(),
+        [&](const auto& item) { return item.handle == handle; });
+    if (it == event_hooks_.end()) return false;
+    event_hooks_.erase(it);
+    return true;
+}
+
+std::vector<Win32EventHook> Win32kState::event_hooks_for(uint32_t event) const {
+    std::lock_guard lock(state_mu_);
+    std::vector<Win32EventHook> matched;
+    for (const auto& hook : event_hooks_) {
+        if (hook.proc <= 0x10000ULL) continue;
+        if (event < hook.event_min || event > hook.event_max) continue;
+        matched.push_back(hook);
+    }
+    return matched;
+}
+
 void Win32kState::discard_callbacks(uint32_t tid) {
     std::lock_guard lock(msg_mu_);
     std::erase_if(callback_queue_, [tid](const auto& call) {

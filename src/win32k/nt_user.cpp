@@ -2622,8 +2622,12 @@ NTSTATUS sys_NtUserTranslateMessage(TrapFrame& tf) {
     if (msg == 0x0100u) {
         auto& w32 = Win32kState::instance();
         bool is_ctrl_char = (wparam == 0x0D || wparam == 0x08 || wparam == 0x09);
-        bool is_alnum = (wparam == 0x20 || (wparam >= 0x30 && wparam <= 0x39) ||
-            (wparam >= 0x41 && wparam <= 0x5A));
+        bool is_letter = (wparam >= 0x41 && wparam <= 0x5A);
+        bool is_alnum = (wparam == 0x20 || (wparam >= 0x30 && wparam <= 0x39) || is_letter);
+        if (w32.is_key_down(0x11) && is_letter && !w32.peek_next_is_char(hwnd)) {
+            w32.post_message(hwnd, 0x0102u, wparam - 0x41u + 1u, lparam);
+            return 1;
+        }
         if (!w32.is_key_down(0x11) && !w32.peek_next_is_char(hwnd) && (is_ctrl_char || is_alnum)) {
             w32.post_message(hwnd, 0x0102u, wparam, lparam);
             return 1;
@@ -2693,7 +2697,12 @@ void complete_callback(TrapFrame& tf, const Win32Callback& call) {
     invoke_guest_wndproc(tf, call.proc, call.msg.hwnd, call.msg.message, call.data, call.result);
 }
 
+void dispatch_win_event(TrapFrame& tf, uint32_t event, uint64_t hwnd,
+    int32_t id_object, int32_t id_child);
+void monitor_edit_caret_events(TrapFrame& tf);
+
 bool pump_callbacks(TrapFrame& tf, uint32_t tid) {
+    monitor_edit_caret_events(tf);
     auto& state = Win32kState::instance();
     Win32Callback call{};
     unsigned count = 0;
@@ -3614,11 +3623,28 @@ NTSTATUS sys_NtUserDefSetText(TrapFrame& tf) {
     return 1;
 }
 
+void update_client_focus(TrapFrame& tf, uint64_t hwnd) {
+    const uint64_t teb = tf.x[18];
+    if (!teb || !readable_user_buffer(reinterpret_cast<const void*>(teb + 0x860), 8) ||
+        !writable_user_buffer(reinterpret_cast<void*>(teb + 0x860), 8)) {
+        return;
+    }
+    static uint8_t client_info_block[0x1000]{};
+    uint64_t info = 0;
+    std::memcpy(&info, reinterpret_cast<const void*>(teb + 0x860), 8);
+    if (!info) {
+        info = reinterpret_cast<uint64_t>(client_info_block);
+        std::memcpy(reinterpret_cast<void*>(teb + 0x860), &info, 8);
+    }
+    std::memcpy(reinterpret_cast<void*>(info + 0x20), &hwnd, 8);
+}
+
 NTSTATUS sys_NtUserSetFocus(TrapFrame& tf) {
     uint64_t target = arg_at(tf, 0);
     auto& w32 = Win32kState::instance();
     uint64_t prev = w32.focused_hwnd();
     w32.set_focus(target);
+    update_client_focus(tf, target);
     if (prev != target) {
         if (prev != 0) {
             if (auto* pw = w32.get_window(prev); pw && pw->wnd_proc > 0x10000ULL) {
@@ -3821,6 +3847,53 @@ NTSTATUS sys_NtUserDeleteMenu(TrapFrame& tf) {
     return sys_NtUserRemoveMenu(tf);
 }
 
+void monitor_edit_caret_events(TrapFrame& tf) {
+    auto& w32 = Win32kState::instance();
+    if (w32.event_hooks_for(0x800Bu).empty()) return;
+    static std::unordered_map<uint64_t, std::pair<uint64_t, int32_t>> last_carets;
+    for (uint64_t hwnd : w32.window_order()) {
+        auto* win = w32.get_window(hwnd);
+        if (!win || win->destroyed || !win->wnd_struct) continue;
+        if (win->class_name.find("Edit") == std::string::npos) continue;
+        uint64_t state = 0;
+        std::memcpy(&state, reinterpret_cast<const uint8_t*>(win->wnd_struct) + 0x160, 8);
+        if (!state || !readable_user_buffer(
+                reinterpret_cast<const void*>(state + 0x20), 4)) continue;
+        int32_t caret = 0;
+        std::memcpy(&caret, reinterpret_cast<const void*>(state + 0x20), 4);
+        auto it = last_carets.find(hwnd);
+        if (it == last_carets.end() || it->second.first != state) {
+            last_carets[hwnd] = {state, caret};
+            continue;
+        }
+        if (caret == it->second.second) continue;
+        it->second.second = caret;
+        dispatch_win_event(tf, 0x800Bu, hwnd, -8, 0);
+    }
+}
+
+void dispatch_win_event(TrapFrame& tf, uint32_t event, uint64_t hwnd,
+    int32_t id_object, int32_t id_child) {
+    auto hooks = Win32kState::instance().event_hooks_for(event);
+    if (hooks.empty()) return;
+    static thread_local bool in_dispatch = false;
+    if (in_dispatch) return;
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    };
+    in_dispatch = true;
+    Guard guard{in_dispatch};
+    const uint32_t event_tid = current_guest_tid(tf);
+    for (const auto& hook : hooks) {
+        volatile uint64_t stack_anchor = 0;
+        uint64_t cb_sp = (reinterpret_cast<uint64_t>(&stack_anchor) - 0x2000ULL) & ~0xFULL;
+        windroid_call_guest7(hook.proc, cb_sp, tf.x[18], hook.handle, event, hwnd,
+            static_cast<uint32_t>(id_object), static_cast<uint32_t>(id_child),
+            event_tid, 0);
+    }
+}
+
 NTSTATUS sys_NtUserCreateCaret(TrapFrame& tf) {
     auto& c = Win32kState::instance().caret();
     c.hwnd = arg_at(tf, 0);
@@ -3837,6 +3910,7 @@ NTSTATUS sys_NtUserSetCaretPos(TrapFrame& tf) {
     c.x = static_cast<int32_t>(arg_at(tf, 0));
     c.y = static_cast<int32_t>(arg_at(tf, 1));
     RemoteDisplayServer::instance().bump_revision();
+    if (c.hwnd != 0) dispatch_win_event(tf, 0x800Bu, c.hwnd, -8, 0);
     return 1;
 }
 
@@ -4381,6 +4455,7 @@ NTSTATUS sys_NtUserSetForegroundWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     if (hwnd != 0) {
         Win32kState::instance().set_focus(hwnd);
+        update_client_focus(tf, hwnd);
         if (SessionClient::instance().is_connected()) {
             SessionClient::instance().raise_focus(hwnd);
         }
@@ -4718,13 +4793,21 @@ NTSTATUS sys_NtUserGetDpiForMonitor(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtUserSetWinEventHook(TrapFrame& tf) {
-    static std::atomic<uint64_t> next_hook{0x00040001ULL};
-    tf.x[0] = next_hook.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t event_min = static_cast<uint32_t>(arg_at(tf, 0));
+    const uint32_t event_max = static_cast<uint32_t>(arg_at(tf, 1));
+    uint64_t proc = arg_at(tf, 4);
+    if (proc <= 0x10000ULL && arg_at(tf, 3) > 0x10000ULL) proc = arg_at(tf, 3);
+    const uint32_t pid = static_cast<uint32_t>(arg_at(tf, 5));
+    const uint32_t tid = static_cast<uint32_t>(arg_at(tf, 6));
+    const uint32_t flags = static_cast<uint32_t>(arg_at(tf, 7));
+    tf.x[0] = Win32kState::instance().add_event_hook(event_min, event_max, proc, pid, tid, flags);
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtUserUnhookWinEvent(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserUnhookWinEvent(TrapFrame& tf) {
+    return Win32kState::instance().remove_event_hook(arg_at(tf, 0)) ? 1 : 0;
+}
 NTSTATUS sys_NtUserModifyUserStartupInfoFlags(TrapFrame& /*tf*/) { return 1; }
 
 NTSTATUS sys_NtUserGetAncestor(TrapFrame& tf) {

@@ -141,6 +141,16 @@ struct Win32Callback {
     Phase phase = Phase::Pending;
 };
 
+struct Win32EventHook {
+    uint64_t handle = 0;
+    uint32_t event_min = 0;
+    uint32_t event_max = 0;
+    uint64_t proc = 0;
+    uint32_t pid = 0;
+    uint32_t tid = 0;
+    uint32_t flags = 0;
+};
+
 struct WindowInsets {
     int32_t left = 0;
     int32_t top = 0;
@@ -421,6 +431,10 @@ public:
     void reply_callback(Win32Callback call);
     void discard_callbacks(uint32_t tid);
     bool pop_callback(uint32_t tid, Win32Callback& call);
+    uint64_t add_event_hook(uint32_t event_min, uint32_t event_max,
+        uint64_t proc, uint32_t pid, uint32_t tid, uint32_t flags);
+    bool remove_event_hook(uint64_t handle);
+    std::vector<Win32EventHook> event_hooks_for(uint32_t event) const;
     void post_quit(uint64_t exit_code, uint32_t target_tid = 0);
     bool pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_tid = 0,
         uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0,
@@ -550,6 +564,8 @@ private:
     std::condition_variable msg_cv_;
     std::deque<Win32Callback> callback_queue_;
     std::deque<Win32Msg> msg_queue_;
+    std::vector<Win32EventHook> event_hooks_;
+    uint64_t next_event_hook_handle_ = 0x00040001ULL;
     uint64_t next_msg_sequence_ = 1;
     struct QueueSeen {
         std::array<uint64_t, 16> sequence{};
