@@ -23,6 +23,7 @@ public:
     bool is_loaded() const { return loaded_; }
 
     bool has_codepoint(uint32_t cp) const { return map_codepoint(cp) != 0; }
+    uint32_t glyph_index_for_codepoint(uint32_t cp) const { return map_codepoint(cp); }
 
     bool render_glyph(uint32_t cp, int pixel_height, GlyphBitmap& out) const;
     bool render_glyph_id(uint32_t glyph_id, int pixel_height, GlyphBitmap& out) const;
@@ -82,6 +83,8 @@ public:
     static FontEngine& instance();
 
     void init(const std::string& sandbox_root, const std::string& custom_font_path = "");
+
+    uint32_t glyph_index(uint32_t codepoint, bool symbol = false);
 
     const GlyphBitmap& get_glyph(uint32_t codepoint, int pixel_height, bool symbol = false);
 

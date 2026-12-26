@@ -831,6 +831,17 @@ GlyphBitmap FontEngine::make_fallback_ascii(uint32_t cp, int pixel_height) const
     return g;
 }
 
+uint32_t FontEngine::glyph_index(uint32_t codepoint, bool symbol) {
+    if (!initialized_) init("");
+    if (symbol && marlett_.is_loaded() && marlett_.has_codepoint(codepoint))
+        return marlett_.glyph_index_for_codepoint(codepoint);
+    for (const auto& f : fonts_) {
+        uint32_t gid = f.glyph_index_for_codepoint(codepoint);
+        if (gid) return gid;
+    }
+    return 0;
+}
+
 const GlyphBitmap& FontEngine::get_glyph(uint32_t codepoint, int pixel_height, bool symbol) {
     if (!initialized_) init("");
     pixel_height = std::clamp(pixel_height, 8, 96);

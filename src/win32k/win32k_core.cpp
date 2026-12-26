@@ -587,6 +587,9 @@ void Win32kState::ensure_initialized() {
         for (int i : {10, 13, 16, 17}) {
             stock_mem[2 * stock_count + i] = stock_objects_[i];
         }
+        // GdiProcessSetup only initializes the process glyph attribute table
+        // when this shared-info flag is non-zero. Windows kernel sets it.
+        *reinterpret_cast<uint32_t*>(gdi_shared_table_addr_ + 0x180094ULL) = 1;
     }
 
     fb_.assign(static_cast<size_t>(fb_width_) * fb_height_, 0xFF1E1E1Eu);
@@ -1338,6 +1341,7 @@ void Win32kState::post_utf8_chars(uint64_t target_hwnd, const std::string& utf8)
             post_message(target_hwnd, 0x0102u, cp, 1);
         }
     }
+    post_input(target_hwnd, 0x000Fu, 0, 0);
 }
 
 void Win32kState::raise_window(uint64_t hwnd) {
@@ -1357,16 +1361,24 @@ uint64_t Win32kState::find_key_target(uint64_t fallback_top) {
         }
         return false;
     };
-    if (in_target(focused_hwnd_)) return focused_hwnd_;
-    if (in_target(caret_.hwnd)) return caret_.hwnd;
+    if (focused_hwnd_ && focused_hwnd_ != fallback_top && in_target(focused_hwnd_))
+        return focused_hwnd_;
+    if (caret_.hwnd && caret_.hwnd != fallback_top && in_target(caret_.hwnd))
+        return caret_.hwnd;
     for (auto it = window_order_.rbegin(); it != window_order_.rend(); ++it) {
         auto* ch = get_window(*it);
         if (!ch || !in_target(*it)) continue;
         std::string cls = lower_ascii(ch->class_name);
-        if (cls == "edit" || cls == "systreeview32" || cls == "syslistview32") {
+        bool is_edit = cls == "edit" ||
+            (cls.size() > 5 && cls.compare(cls.size() - 5, 5, "!edit") == 0) ||
+            cls.find("richedit") != std::string::npos;
+        if (is_edit || cls == "systreeview32" || cls == "syslistview32" ||
+            cls == "6.0.26100.1!systreeview32" || cls == "6.0.26100.1!syslistview32") {
             return ch->hwnd;
         }
     }
+    if (in_target(focused_hwnd_)) return focused_hwnd_;
+    if (in_target(caret_.hwnd)) return caret_.hwnd;
     if (in_target(fallback_top)) return fallback_top;
     for (auto it = window_order_.rbegin(); it != window_order_.rend(); ++it) {
         auto* w = get_window(*it);

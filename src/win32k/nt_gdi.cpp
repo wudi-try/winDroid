@@ -1965,8 +1965,37 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
         std::memcpy(pv + 16, &w, 4);
         pv[23] = 1;
         std::string name = !obj->font_name.empty() ? obj->font_name : "Segoe UI";
-        for (size_t i = 0; i < name.size() && i < 31; ++i) {
-            uint16_t ch = static_cast<uint8_t>(name[i]);
+        std::u16string wname;
+        for (size_t i = 0; i < name.size();) {
+            uint8_t b0 = static_cast<uint8_t>(name[i]);
+            uint32_t cp = b0;
+            size_t step = 1;
+            if ((b0 & 0xE0u) == 0xC0u && i + 1 < name.size()) {
+                cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(name[i + 1]) & 0x3Fu);
+                step = 2;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < name.size()) {
+                cp = ((b0 & 0x0Fu) << 12) |
+                    ((static_cast<uint8_t>(name[i + 1]) & 0x3Fu) << 6) |
+                    (static_cast<uint8_t>(name[i + 2]) & 0x3Fu);
+                step = 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < name.size()) {
+                cp = ((b0 & 0x07u) << 18) |
+                    ((static_cast<uint8_t>(name[i + 1]) & 0x3Fu) << 12) |
+                    ((static_cast<uint8_t>(name[i + 2]) & 0x3Fu) << 6) |
+                    (static_cast<uint8_t>(name[i + 3]) & 0x3Fu);
+                step = 4;
+            }
+            i += step;
+            if (cp <= 0xFFFFu) {
+                wname.push_back(static_cast<char16_t>(cp));
+            } else {
+                cp -= 0x10000u;
+                wname.push_back(static_cast<char16_t>(0xD800u + (cp >> 10)));
+                wname.push_back(static_cast<char16_t>(0xDC00u + (cp & 0x3FFu)));
+            }
+        }
+        for (size_t i = 0; i < wname.size() && i < 31; ++i) {
+            uint16_t ch = wname[i];
             std::memcpy(pv + 28 + i * 2, &ch, 2);
         }
         return 92;
@@ -2176,7 +2205,30 @@ NTSTATUS sys_NtGdiGetCharABCWidthsW(TrapFrame& tf) {
     return 1;
 }
 NTSTATUS sys_NtGdiFontIsLinked(TrapFrame& /*tf*/) { return 0; }
+NTSTATUS sys_NtGdiAnyLinkedFonts(TrapFrame& /*tf*/) { return 0; }
 NTSTATUS sys_NtGdiQueryFontAssocInfo(TrapFrame& /*tf*/) { return 0; }
+
+NTSTATUS sys_NtGdiGetGlyphIndicesW(TrapFrame& tf) {
+    uint64_t str_va = arg_at(tf, 1);
+    int count = static_cast<int>(static_cast<int32_t>(arg_at(tf, 2)));
+    uint64_t glyph_va = arg_at(tf, 3);
+    uint32_t mode = static_cast<uint32_t>(arg_at(tf, 4));
+    if (count == 0) return 0;
+    if (count < 0 || count > 0x10000) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    const size_t bytes = static_cast<size_t>(count) * 2;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(str_va), bytes) ||
+        !writable_user_buffer(reinterpret_cast<void*>(glyph_va), bytes)) {
+        return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    }
+    const auto* src = reinterpret_cast<const uint16_t*>(str_va);
+    auto* dst = reinterpret_cast<uint16_t*>(glyph_va);
+    for (int i = 0; i < count; ++i) {
+        uint32_t gid = FontEngine::instance().glyph_index(src[i]);
+        if (!gid) gid = (mode & 1u) ? 0xFFFFu : 0u;
+        dst[i] = static_cast<uint16_t>(gid);
+    }
+    return count;
+}
 
 NTSTATUS sys_NtGdiCreatePatternBrushInternal(TrapFrame& tf) {
     GdiObject br{};
@@ -2642,7 +2694,7 @@ bool execute_batch_record(GdiObject* dc, uint16_t type, uint16_t size, const uin
     }
     if (type == 2 && size >= 96) {
         auto flags = batch_field<uint32_t>(record, 32);
-        auto count = batch_field<uint32_t>(record, 56);
+        auto count = size > 56 ? batch_field<uint32_t>(record, 56) : 0;
         unsigned available = size - 84;
         if (!count || count > available / 2) return false;
         int32_t rc[4];
@@ -2706,7 +2758,6 @@ bool flush_batch(TrapFrame& tf, uint64_t only_dc, uint64_t source) {
     if (!count) return !(batch_field<uint32_t>(p, 0x2f0) & 0x3fffffff);
     GdiBatch batch;
     std::memcpy(&batch, p + 0x2f0, sizeof(batch));
-    if (only_dc && only_dc != batch.dc && (!source || source != batch.dc)) return true;
     auto bytes = batch.flags & 0x3fffffff;
     if (bytes > sizeof(batch.data) || count > bytes / 8) return false;
     unsigned pos = 0;
@@ -2815,6 +2866,7 @@ struct EnumFontFaceInfo {
     std::u16string full_name;
     std::u16string style;
     std::u16string script;
+    std::vector<std::u16string> aliases;
     uint32_t units_per_em = 2048;
     uint16_t win_ascent = 0;
     uint16_t win_descent = 0;
@@ -2860,7 +2912,8 @@ std::u16string decode_name_string(const uint8_t* p, size_t bytes, bool latin1) {
 }
 
 void parse_name_table(const std::vector<uint8_t>& d, size_t off, size_t len,
-    std::u16string& family, std::u16string& full, std::u16string& style) {
+    std::u16string& family, std::u16string& full, std::u16string& style,
+    std::vector<std::u16string>& aliases) {
     if (off + 6 > d.size() || len < 6) return;
     uint16_t count = be16_at(d, off + 2);
     uint16_t string_off = be16_at(d, off + 4);
@@ -2895,6 +2948,10 @@ void parse_name_table(const std::vector<uint8_t>& d, size_t off, size_t len,
         }
         std::u16string value = decode_name_string(d.data() + src, slen, latin1);
         if (value.empty()) continue;
+        if (nid == 1 || nid == 16 || nid == 4) {
+            if (std::find(aliases.begin(), aliases.end(), value) == aliases.end())
+                aliases.push_back(value);
+        }
         Best* dst = nid == 1 ? &b_family :
             nid == 16 ? &b_typographic :
             nid == 4 ? &b_full : &b_style;
@@ -2980,7 +3037,8 @@ void parse_sfnt_face(const std::vector<uint8_t>& d, size_t base,
     };
     EnumFontFaceInfo face;
     if (const auto* name = find_table("name")) {
-        parse_name_table(d, name->off, name->len, face.family, face.full_name, face.style);
+        parse_name_table(d, name->off, name->len, face.family, face.full_name, face.style,
+            face.aliases);
     }
     if (face.family.empty()) return;
     if (const auto* head = find_table("head")) {
@@ -3206,6 +3264,15 @@ bool ascii_name_equals(const std::string& lhs, const std::string& rhs) {
     return true;
 }
 
+bool face_has_name(const EnumFontFaceInfo& face, const std::string& name) {
+    if (ascii_name_equals(name, utf16_to_utf8_simple(face.family)) ||
+        ascii_name_equals(name, utf16_to_utf8_simple(face.full_name))) return true;
+    for (const auto& alias : face.aliases) {
+        if (ascii_name_equals(name, utf16_to_utf8_simple(alias))) return true;
+    }
+    return false;
+}
+
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& data) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
@@ -3246,10 +3313,10 @@ NTSTATUS sys_NtGdiEnumFonts(TrapFrame& tf) {
 
     std::vector<EnumFontFaceInfo> faces = installed_font_faces();
     std::vector<const EnumFontFaceInfo*> selected;
+    const std::string face_filter_utf8 = face_filter.empty() ? std::string()
+        : utf16_to_utf8_simple(face_filter);
     for (const auto& face : faces) {
-        if (!face_filter.empty() &&
-            !utf16_name_equals(face.family, face_filter) &&
-            !utf16_name_equals(face.full_name, face_filter)) {
+        if (!face_filter.empty() && !face_has_name(face, face_filter_utf8)) {
             continue;
         }
         if (charset != 0 && charset != 1) {
@@ -3300,15 +3367,14 @@ NTSTATUS sys_NtGdiGetFontData(TrapFrame& tf) {
     const auto faces = installed_font_faces();
     const EnumFontFaceInfo* match = nullptr;
     for (const auto& face : faces) {
-        if (ascii_name_equals(face_name, utf16_to_utf8_simple(face.family)) ||
-            ascii_name_equals(face_name, utf16_to_utf8_simple(face.full_name))) {
+        if (face_has_name(face, face_name)) {
             match = &face;
             break;
         }
     }
     if (!match) {
         for (const auto& face : faces) {
-            if (ascii_name_equals("Segoe UI", utf16_to_utf8_simple(face.family))) {
+            if (face_has_name(face, "Segoe UI")) {
                 match = &face;
                 break;
             }
@@ -5099,10 +5165,12 @@ REGISTER_NT_SYSCALL(NtGdiQueryFontAssocInfo, 0x10E2, sys_NtGdiQueryFontAssocInfo
 REGISTER_NT_SYSCALL(NtGdiSetBoundsRect, 0x10E8, sys_NtGdiSetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiEnumFonts, 0x129A, sys_NtGdiEnumFonts);
 REGISTER_NT_SYSCALL(NtGdiFontIsLinked, 0x12A7, sys_NtGdiFontIsLinked);
+REGISTER_NT_SYSCALL(NtGdiAnyLinkedFonts, 0x1188, sys_NtGdiAnyLinkedFonts);
 REGISTER_NT_SYSCALL(NtGdiGetBoundsRect, 0x12AC, sys_NtGdiGetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiGetCharABCWidthsW, 0x12B2, sys_NtGdiGetCharABCWidthsW);
 REGISTER_NT_SYSCALL(NtGdiGetCurrentDpiInfo, 0x12B6, sys_NtGdiGetCurrentDpiInfo);
 REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue);
+REGISTER_NT_SYSCALL(NtGdiGetGlyphIndicesW, 0x12C6, sys_NtGdiGetGlyphIndicesW);
 REGISTER_NT_SYSCALL(NtGdiGetGlyphOutline, 0x12C7, sys_NtGdiGetGlyphOutline);
 REGISTER_NT_SYSCALL(NtGdiDdDDISetProcessDeviceRemovalSupport, 0x1249, sys_NtGdiDdDDISetProcessDeviceRemovalSupport);
 REGISTER_NT_SYSCALL(NtDCompositionGetFrameStatistics, 0x112D, sys_NtDCompositionGetFrameStatistics);

@@ -212,6 +212,7 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/win32u.dll \
     /Windows/System32/gdi32.dll \
     /Windows/System32/gdi32full.dll \
+    /Windows/System32/TextShaping.dll \
     /Windows/System32/shell32.dll \
     /Windows/System32/shlwapi.dll \
     /Windows/System32/SHCore.dll \
